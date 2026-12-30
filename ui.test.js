@@ -1,0 +1,208 @@
+// Drives the real page in headless Chrome against stand-ins for Claude's `db` and `sample`.
+// Set CHROME to the browser's path if it isn't in one of the usual places.
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const execFile = require('node:util').promisify(require('node:child_process').execFile);
+
+const chrome = [
+  process.env.CHROME,
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+].find(p => p && fs.existsSync(p));
+
+// Runs in the page, before its own scripts.
+function standIns({ docs = {}, reply, photos = true }) {
+  const store = new Map(Object.entries(docs));
+  const listeners = new Set();
+  const later = () => new Promise(done => setTimeout(done, 1));
+  let ids = 0;
+  const fake = window.fake = { store, reply, failing: false, prompts: [], notify: () => listeners.forEach(tell => tell()) };
+  const metadata = { fromCache: false, hasPendingWrites: false };
+  const snapshot = key => ({ id: key.split('/').pop(), exists: store.has(key), data: () => store.get(key), metadata });
+  const write = async change => {
+    await later();
+    if (fake.failing) throw { code: 'unavailable', message: 'stand-in failure' };
+    change();
+    fake.notify();
+  };
+  const listen = tell => { listeners.add(tell); setTimeout(tell, 1); return () => listeners.delete(tell); };
+  const doc = key => ({
+    id: key.split('/').pop(),
+    get: async () => { await later(); return snapshot(key); },
+    set: data => write(() => store.set(key, JSON.parse(JSON.stringify(data)))),
+    update: data => write(() => {
+      if (!store.has(key)) throw { code: 'invalid_argument', message: 'no such document' };
+      store.set(key, { ...store.get(key), ...JSON.parse(JSON.stringify(data)) });
+    }),
+    delete: () => write(() => store.delete(key)),
+    onSnapshot: next => listen(() => next(snapshot(key))),
+  });
+  const collection = name => ({
+    doc: (id = `new${++ids}`) => doc(`${name}/${id}`),
+    add: async data => { const ref = collection(name).doc(); await ref.set(data); return ref; },
+    onSnapshot: next => listen(() => next({
+      docs: [...store.keys()].filter(key => key.startsWith(`${name}/`)).sort().map(snapshot),
+      metadata,
+    })),
+  });
+  const ask = async prompt => {
+    fake.prompts.push(prompt);
+    await later();
+    if (fake.reply?.code) throw fake.reply;
+    return fake.reply;
+  };
+  const sample = Object.assign(async prompt => ({ text: String(await ask(prompt)) }), {
+    json: ask,
+    limits: async () => (photos ? { images: { mediaTypes: ['image/png'] } } : {}),
+  });
+  window.claude = { use: async name => ({ db: { doc, collection }, sample })[name] ?? null };
+}
+
+// Runs in the page: what the scenarios below use to act and look.
+function helpers() {
+  const all = selector => [...document.querySelectorAll(selector)].filter(e => e.checkVisibility());
+  return {
+    all,
+    settle: () => new Promise(done => setTimeout(done, 60)),
+    day: n => { const d = new Date(); d.setDate(d.getDate() + n); return d.toLocaleDateString('sv'); },
+    names: list => all(`#${list} .name`).map(e => e.textContent),
+    press: label => {
+      const button = all('button').find(b => b.textContent === label || b.ariaLabel === label);
+      if (!button) throw new Error(`no visible button "${label}"`);
+      button.click();
+    },
+    fill: (field, value) => {
+      field.value = value;
+      for (const type of ['input', 'change']) field.dispatchEvent(new Event(type, { bubbles: true }));
+    },
+    scan: () => {
+      const files = new DataTransfer();
+      files.items.add(new File(['x'], 'receipt.png', { type: 'image/png' }));
+      const input = document.getElementById('photo');
+      input.files = files.files;
+      input.dispatchEvent(new Event('change'));
+    },
+    saved: (prefix = 'items/') => [...window.fake.store].filter(([key]) => key.startsWith(prefix)).map(([, data]) => data),
+    text: id => document.getElementById(id).textContent,
+  };
+}
+
+async function inPage(setup, scenario) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'inventory-ui-'));
+  try {
+    const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8').replace('<head>', () =>
+      `<head><base href="${pathToFileURL(__dirname)}/"><script>(${standIns})(${JSON.stringify(setup)})</script>`)
+      + `<script>addEventListener('load', async () => {
+          const page = (${helpers})();
+          await page.settle();
+          const out = await (${scenario})(page).then(value => ({ value }), error => ({ error: String(error.stack ?? error) }));
+          document.body.append(Object.assign(document.createElement('pre'), { id: 'result', textContent: encodeURIComponent(JSON.stringify(out)) }));
+        });</script>`;
+    fs.writeFileSync(path.join(dir, 'page.html'), html);
+    const { stdout } = await execFile(chrome, ['--headless', '--disable-gpu', '--no-first-run', `--user-data-dir=${dir}/profile`,
+      '--window-size=390,844', '--virtual-time-budget=20000', '--dump-dom', pathToFileURL(path.join(dir, 'page.html')).href],
+    { timeout: 45000, maxBuffer: 1e8 });
+    const result = stdout.match(/<pre id="result">([^<]*)<\/pre>/);
+    assert.ok(result, 'the scenario did not finish');
+    const { value, error } = JSON.parse(decodeURIComponent(result[1]));
+    assert.equal(error, undefined);
+    return value;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+}
+
+const ui = (name, setup, scenario, check) =>
+  test(name, { skip: !chrome && 'Chrome not found', concurrency: true }, async () => check(await inPage(setup, scenario)));
+
+test.describe('page', { concurrency: 4 }, () => {
+  ui('adding by hand saves the item and clears the form', {}, async p => {
+    p.fill(document.getElementById('item-name'), '  <b>Milk</b> ');
+    p.press('Add');
+    await p.settle();
+    return { names: p.names('food'), saved: p.saved(), left: document.getElementById('item-name').value };
+  }, r => {
+    assert.deepEqual(r.names, ['<b>Milk</b>']);
+    assert.equal(r.saved[0].name, '<b>Milk</b>');
+    assert.equal(r.left, '');
+  });
+
+  ui('a failed save keeps what was typed and says so', {}, async p => {
+    window.fake.failing = true;
+    p.fill(document.getElementById('item-name'), 'Milk');
+    p.press('Add');
+    await p.settle();
+    return { left: document.getElementById('item-name').value, message: p.text('message'), saved: p.saved() };
+  }, r => {
+    assert.equal(r.left, 'Milk');
+    assert.match(r.message, /Couldn't save Milk/);
+    assert.deepEqual(r.saved, []);
+  });
+
+  ui('items saved by the first version still show, sort and can be put back',
+    { docs: { 'items/a': { name: 'Rice', type: 'food', qty: '1', expires: '' }, 'items/b': { name: 'Soap', type: 'supply', qty: '2', expires: '' }, 'items/c': { name: 'Eggs', type: 'food', qty: '12', expires: '2099-01-01' } } },
+    async p => {
+      const before = [p.names('food'), p.names('supply')];
+      p.press('Used up Eggs');
+      await p.settle();
+      const gone = p.names('food');
+      p.press('Undo: put back Eggs');
+      await p.settle();
+      return { before, gone, after: p.names('food'), eggs: window.fake.store.get('items/c') };
+    }, r => {
+      assert.deepEqual(r.before, [['Eggs', 'Rice'], ['Soap']]);
+      assert.deepEqual(r.gone, ['Rice']);
+      assert.deepEqual(r.after, ['Eggs', 'Rice']);
+      assert.deepEqual(r.eggs, { name: 'Eggs', type: 'food', qty: '12', expires: '2099-01-01' });
+    });
+
+  ui('a scanned receipt is saved only after it is confirmed',
+    { reply: { purchased: null, unread: 1, items: [{ name: 'Milk', type: 'food', qty: 1, days: 7 }, { name: 'Dish soap', type: 'supply', qty: 1, days: null }] } },
+    async p => {
+      p.scan();
+      await p.settle();
+      const before = { saved: p.saved().length, note: p.text('review-note') };
+      p.press('Skip Dish soap');
+      p.press('Add these items');
+      await p.settle();
+      return { before, saved: p.saved(), open: p.all('#review').length, week: p.day(7) };
+    }, r => {
+      assert.equal(r.before.saved, 0);
+      assert.match(r.before.note, /1 line couldn't be read/);
+      assert.deepEqual(r.saved.map(i => i.name), ['Milk']);
+      assert.equal(r.saved[0].expires, r.week);
+      assert.equal(r.open, 0);
+    });
+
+  ui('a receipt that fails halfway keeps only the unsaved rows, so a retry adds nothing twice',
+    { reply: { items: [{ name: 'Milk', days: 7 }, { name: 'Bread', days: 4 }] } },
+    async p => {
+      p.scan();
+      await p.settle();
+      const { store } = window.fake;
+      const set = store.set.bind(store);
+      store.set = (key, data) => { set(key, data); if (key.startsWith('items/')) window.fake.failing = true; };
+      p.press('Add these items');
+      await p.settle();
+      const left = p.all('#found input[aria-label="Item name"]').map(i => i.value);
+      store.set = set;
+      window.fake.failing = false;
+      p.press('Add these items');
+      await p.settle();
+      return { left, saved: p.saved().map(i => i.name).sort() };
+    }, r => {
+      assert.deepEqual(r.left, ['Bread']);
+      assert.deepEqual(r.saved, ['Bread', 'Milk']);
+    });
+
+  ui('scanning problems are explained', { reply: { code: 'rate_limited' } }, async p => {
+    p.scan();
+    await p.settle();
+    return p.text('message');
+  }, message => assert.match(message, /usage limit/));
+});
