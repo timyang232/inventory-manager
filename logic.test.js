@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { daysLeft, status, label, matches, usableFood, suggest, fromReceipt, estimate, isRisky, canFreeze, freeze, thaw, hint } = require('./logic.js');
+const { daysLeft, status, label, matches, usableFood, suggest, fromReceipt, estimate, isRisky, canFreeze, freeze, thaw, hint, guessType } = require('./logic.js');
 
 const today = '2026-12-29';
 const food = (name, expires = '') => ({ name, expires, type: 'food', qty: 1 });
@@ -58,6 +58,14 @@ test('ingredients match whole words, ignoring plurals', () => {
   assert.ok(matches('Frozen berries', 'berry'));
   assert.ok(!matches('Eggplant', 'egg'));
   assert.ok(!matches('Hot sauce', 'soy sauce'));
+  assert.ok(matches('Soy sauce', 'soy sauce'));
+  assert.ok(!matches('Peanut butter', 'butter') && !matches('Oat milk', 'milk'));
+  assert.ok(matches('Peanut butter', 'peanut butter'));
+  assert.ok(!matches('Milk', '7')); // nothing to look for matches nothing
+});
+
+test('things for the house are told from food', () => {
+  assert.deepEqual(['Dish soap', 'Paper towels', 'AA batteries', 'Milk', 'Chicken wings'].map(guessType), ['supply', 'supply', 'supply', 'food', 'food']);
 });
 
 test('expired food and supplies are never cooked with', () => {

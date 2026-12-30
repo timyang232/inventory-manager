@@ -32,7 +32,10 @@
   button { cursor: pointer; }
   form button:not([type=button]) { background: var(--accent); color: var(--card); border-color: var(--accent); padding-inline: 20px; }
   button:disabled { opacity: .5; cursor: default; }
-  #undo { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); padding-inline: 20px; box-shadow: 0 2px 12px #0006; }
+  #bar { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; align-items: center; width: max-content; max-width: calc(100% - 32px); box-sizing: border-box; padding: 8px 8px 8px 16px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 2px 12px #0006; }
+  #review:not([hidden]) ~ #bar { display: none; }
+  #bar span { overflow-wrap: anywhere; }
+  #bar button { flex: none; }
   li { margin-bottom: 8px; }
   [hidden] { display: none !important; }
   #review > :not(button) { flex: 1 1 100%; margin: 0; }
@@ -43,20 +46,27 @@
   .found input[type=number] { width: 60px; }
   .item { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .item input:invalid { border-color: var(--expired); }
-  .name { flex: 1 1 160px; font-weight: 600; overflow-wrap: anywhere; }
+  .what { flex: 1 1 0; min-width: 0; }
+  .name { font-weight: 600; overflow-wrap: anywhere; }
+  .link { min-height: 32px; padding: 0 8px; border: 0; background: none; color: var(--accent); font-size: .85rem; text-decoration: underline; }
+  .edit { flex: 1 1 100%; display: flex; gap: 8px; }
+  .edit label:first-child { flex: none; }
+  .edit label:last-child { flex: 0 1 200px; }
+  .edit input[type=date] { width: 100%; min-width: 0; }
+  .buy { display: flex; gap: 12px; align-items: center; padding: 0; font-size: 1rem; color: inherit; }
+  .buy input { width: 24px; min-height: 24px; margin: 10px 0 10px 12px; accent-color: var(--accent); }
+  .buy input:checked + span { color: var(--muted); text-decoration: line-through; }
+  #shop-form { margin: 0 0 8px; }
+  #shop li { padding: 0; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; }
   .muted, .ok { color: var(--muted); }
   .badge { font-size: .85rem; }
-  .hint { flex: 1 1 100%; order: 3; margin: 0; font-size: .85rem; color: var(--muted); }
+  .hint { flex: 1 1 100%; margin: 0; font-size: .85rem; color: var(--muted); }
+  .hint:empty { margin-top: -12px; }
   .expired, #message { color: var(--expired); font-weight: 600; }
   .soon { color: var(--soon); font-weight: 600; }
   a { color: var(--accent); }
-  @media (max-width: 600px) { /* name and status on one line, controls on the next */
-    .item::after { content: ''; flex-basis: 100%; margin-top: -8px; order: 1; }
-    .item input, .item button { order: 2; }
-    .item input[type=number] { width: 60px; }
-    .item input[type=date] { flex: 1 1 120px; min-width: 0; }
-    .name { flex-basis: 0; }
-  }
+
 </style>
 </head>
 <body>
@@ -81,11 +91,19 @@
   <button id="add-button" disabled>Add</button>
   <p id="item-note" class="hint" role="status"></p>
 </form>
-<button id="undo" type="button" hidden></button>
+<div id="bar" role="status" hidden><span id="gone"></span> <button id="undo" type="button">Undo</button> <button id="again" type="button">Buy again</button></div>
 
 <h2>What to cook today</h2>
 <ul id="cook"></ul>
 <p id="search"></p>
+
+<h2>Shopping list</h2>
+<form id="shop-form">
+  <label>Buy next time <input id="shop-name" required maxlength="80" pattern=".*\S.*" autocomplete="off"></label>
+  <button>Add to list</button>
+</form>
+<ul id="shop"></ul>
+<p id="ticked" class="actions" hidden><button id="move-ticked" type="button"></button> <button id="clear-ticked" type="button">Clear ticked</button></p>
 
 <h2>Food</h2>
 <ul id="food"></ul>
@@ -105,7 +123,7 @@ const el = (tag, props, ...children) => {
 };
 
 let db, sample, removed, loaded = false;
-let items = [];
+let items = [], shopping = [];
 const rows = new Map(); // item id -> its row, reused so a sync never resets a field in use
 
 // One write at a time, as the store asks. Resolves to whether it was saved.
@@ -118,6 +136,7 @@ function row(id) {
   let item;
   const doc = db.doc(`items/${id}`);
   const name = el('span', { className: 'name' });
+  const count = el('span', { className: 'muted' });
   const badge = el('span');
   const hintLine = el('p', { className: 'hint' });
   // Half-typed dates (year 0002) fail `min`, so only a finished value is saved.
@@ -128,6 +147,11 @@ function row(id) {
     qty: el('input', { type: 'number', min: 1, required: true, onchange: edit(qty => ({ qty })) }),
     expires: el('input', { type: 'date', min: '2000-01-01', onchange: edit(expires => ({ expires, estimated: false })) }),
   };
+  const editor = el('div', { className: 'edit', hidden: true }, el('label', {}, 'Quantity', fields.qty), el('label', {}, 'Expires', fields.expires));
+  const toggle = el('button', { type: 'button', className: 'link', textContent: 'Edit', ariaExpanded: 'false', onclick() {
+    editor.hidden = !editor.hidden;
+    toggle.ariaExpanded = String(!editor.hidden);
+  } });
   const cold = el('button', { type: 'button', onclick() {
     write(item.name, () => doc.update((item.frozen ? thaw : freeze)(item, today())));
   } });
@@ -139,6 +163,8 @@ function row(id) {
     item = latest;
     const days = daysLeft(item, today());
     name.textContent = item.name;
+    count.textContent = item.qty === '1' ? '' : ` × ${item.qty}`;
+    toggle.ariaLabel = `Edit ${item.name}`;
     badge.textContent = label(item, today());
     badge.className = `badge ${status(days)}`;
     hintLine.textContent = hint(item, today());
@@ -151,7 +177,35 @@ function row(id) {
     fields.expires.ariaLabel = `Expiry date of ${item.name}`;
     used.ariaLabel = `${used.textContent} ${item.name}`;
     for (const key in fields) if (fields[key] !== document.activeElement) fields[key].value = item[key];
-  } }, name, badge, fields.qty, fields.expires, cold, used, hintLine);
+  } }, el('div', { className: 'what' }, name, count, el('div', {}, badge, toggle)), cold, used, editor, hintLine);
+}
+
+const onList = name => shopping.find(s => matches(s.name, name) && matches(name, s.name));
+
+// Doing this twice changes nothing, and wanting something again takes its tick off.
+async function wantAgain(name, type) {
+  const known = onList(name);
+  if (known && !known.got) return true;
+  return write(name, () => (known ? db.doc(`shopping/${known.id}`).update({ got: false })
+    : db.collection('shopping').add({ name, type, got: false })));
+}
+
+// Whatever comes into the house no longer needs buying.
+async function bought(name) {
+  for (const s of shopping.filter(s => matches(name, s.name))) await write(s.name, () => db.doc(`shopping/${s.id}`).delete());
+}
+
+function renderShopping() {
+  const focused = document.activeElement.id;
+  $('shop').replaceChildren(...[...shopping].sort((a, b) => a.name.localeCompare(b.name)).map(s =>
+    el('li', {}, el('label', { className: 'buy' },
+      el('input', { type: 'checkbox', id: `buy-${s.id}`, checked: s.got, onchange: ({ target }) =>
+        write(s.name, () => db.doc(`shopping/${s.id}`).update({ got: target.checked })) }),
+      el('span', { textContent: s.name })))));
+  const ticked = shopping.filter(s => s.got).length;
+  $('ticked').hidden = !ticked;
+  $('move-ticked').textContent = `Put ${ticked} ticked in my inventory`;
+  if (focused.startsWith('buy-')) $(focused)?.focus();
 }
 
 function render() {
@@ -179,12 +233,22 @@ function render() {
     ? `${items.length} item${items.length === 1 ? '' : 's'}: ${counts.expired} past date, ${counts.soon} to use within ${SOON_DAYS} days.`
     : 'Nothing here yet. Add the first thing you bought.';
 
+  renderCook();
+  $('bar').hidden = !removed;
+  $('gone').textContent = removed ? `${removed.name} removed.` : '';
+}
+
+function renderCook() {
   const ideas = suggest(items, today());
   $('cook').replaceChildren(...ideas.map(r => el('li', {},
     el('strong', { textContent: r.name }),
     el('p', { textContent: r.how }),
     el('p', { className: 'muted', textContent: `Uses: ${r.uses.map(i => `${i.name} (${label(i, today())})`).join(', ')}` }),
-    ...(r.missing.length ? [el('p', { className: 'soon', textContent: `You still need: ${r.missing.join(', ')}` })] : []))));
+    ...(r.missing.length ? [el('p', { className: 'soon', textContent: `You still need: ${r.missing.join(', ')}` })] : []),
+    ...(r.missing.some(name => !onList(name)) ? [el('button', { type: 'button', textContent: 'Put on shopping list',
+      ariaLabel: `Put ${r.missing.join(', ')} on shopping list`, async onclick() {
+        for (const name of r.missing) if (!await wantAgain(name, 'food')) return;
+      } })] : []))));
 
   const first = usableFood(items, today()).slice(0, 3).map(i => i.name);
   $('search').replaceChildren(...(first.length
@@ -192,9 +256,6 @@ function render() {
        el('a', { href: `https://www.google.com/search?q=${encodeURIComponent(`recipes with ${first.join(', ')}`)}`,
                  target: '_blank', rel: 'noreferrer', textContent: `Search the web for recipes with ${first.join(', ')}` })]
     : ['Add some food to get ideas.']));
-
-  $('undo').hidden = !removed;
-  $('undo').textContent = removed ? `Undo: put back ${removed.name}` : '';
 }
 
 // Fills in a typical date for food the table knows, but never over a date the person typed.
@@ -217,7 +278,10 @@ $('add').onsubmit = async event => {
   item.estimated = !!item.expires && item.expires === suggested;
   $('add-button').disabled = true;
   // The form is cleared only once the item is saved, so a failed save loses nothing.
-  if (await write(item.name, () => db.collection('items').add(item))) form.reset();
+  if (await write(item.name, () => db.collection('items').add(item))) {
+    form.reset();
+    await bought(item.name);
+  }
   $('add-button').disabled = false;
   form.elements.name.focus();
 };
@@ -225,6 +289,29 @@ $('add').onsubmit = async event => {
 $('undo').onclick = async () => {
   const { id, ...item } = removed;
   if (await write(item.name, () => db.doc(`items/${id}`).set(item))) { removed = undefined; render(); }
+};
+
+$('again').onclick = async () => {
+  if (await wantAgain(removed.name, removed.type)) { removed = undefined; render(); }
+};
+
+$('shop-form').onsubmit = async event => {
+  event.preventDefault();
+  const name = $('shop-name').value.trim();
+  if (await wantAgain(name, guessType(name))) event.target.reset();
+};
+
+$('move-ticked').onclick = async () => {
+  for (const s of shopping.filter(s => s.got)) {
+    const type = s.type ?? guessType(s.name), expires = type === 'food' ? estimate(s.name, today()) : '';
+    // Same id in both lists, so a retry after a failure can't add it twice.
+    if (!await write(s.name, () => db.doc(`items/${s.id}`).set({ name: s.name, type, qty: '1', expires, estimated: !!expires }))) return;
+    if (!await write(s.name, () => db.doc(`shopping/${s.id}`).delete())) return;
+  }
+};
+
+$('clear-ticked').onclick = async () => {
+  for (const s of shopping.filter(s => s.got)) if (!await write(s.name, () => db.doc(`shopping/${s.id}`).delete())) return;
 };
 
 const SCAN_ERRORS = {
@@ -330,6 +417,7 @@ $('review').onsubmit = async event => {
     const { id, ...item } = li.read();
     if (!await write(item.name, () => db.doc(`items/${id}`).set(item))) break;
     li.remove();
+    await bought(item.name);
   }
   const failed = $('message').textContent;
   await keepDraft();
@@ -369,7 +457,13 @@ async function start() {
     say('Lost the connection to your list. Reload the page.');
   });
 
-  draft().onSnapshot(draftChanged, () => {}); // a lost connection is already reported for the list itself
+  // A lost connection is already reported for the list itself.
+  draft().onSnapshot(draftChanged, () => {});
+  db.collection('shopping').onSnapshot(snap => {
+    shopping = snap.docs.map(d => ({ ...d.data(), id: d.id }));
+    renderShopping();
+    if (loaded) renderCook();
+  }, () => {});
 
   sample = await window.claude.use('sample');
   const photos = (await sample?.limits().catch(() => null))?.images;

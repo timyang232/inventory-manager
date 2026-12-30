@@ -42,11 +42,16 @@ const words = text =>
   (text.toLowerCase().match(/\p{L}+/gu) ?? []).map(w =>
     w.replace(/ies$/, 'y').replace(/(o|sh|ch)es$/, '$1').replace(/s$/, ''));
 
-// shortcut: whole-word match, so "peanut butter" counts as "butter"; add per-recipe exclusions if that misleads.
+// "Peanut butter" is no butter and "Oat milk" no milk, unless that is what was asked for.
+const PLANT = words('peanut almond cashew oat soy coconut');
 const matches = (itemName, need) => {
-  const have = words(itemName);
-  return words(need).every(w => have.includes(w));
+  const have = words(itemName), want = words(need);
+  return want.length > 0 && want.every(w => have.includes(w)) && !PLANT.some(p => have.includes(p) && !want.includes(p));
 };
+
+// Used only when something bought without a receipt moves from the shopping list to the inventory.
+const SUPPLY = new Set(words('soap detergent softener paper towel tissue napkin foil wrap sponge battery bulb shampoo conditioner toothpaste toothbrush floss deodorant razor cleaner bleach wipe diaper trash garbage candle'));
+const guessType = name => (words(name).some(w => SUPPLY.has(w)) ? 'supply' : 'food');
 
 // Cautious home storage times: [name, days in the fridge or cupboard, days in the freezer, risky once past date].
 // null means no fixed time (it depends on ripeness), 0 means it doesn't freeze well.
@@ -70,7 +75,7 @@ const SHELF = [
   .sort((a, b) => b.name.length - a.name.length);
 
 // Words that change what a food is, so the table doesn't apply ("Peanut butter", "Canned salmon").
-const OTHER_FOOD = new Set(words('peanut almond cashew oat soy coconut frozen canned dried powdered evaporated condensed smoked black instant vegan'));
+const OTHER_FOOD = new Set([...PLANT, ...words('frozen canned dried powdered evaporated condensed smoked black instant vegan')]);
 // Words after a food's name that don't change what it is ("Chicken breast", "Milk 1 gallon").
 const FORMS = new Set(words('breast thigh wing drumstick leg tender fillet filet chop loin tenderloin roast rib boneless skinless lean whole half gallon quart pint dozen large medium small organic fresh sliced slice shredded block stick loaf bag pack floret crown stalk bunch clove head roma cherry pound lb oz'));
 
@@ -159,4 +164,4 @@ function fromReceipt(reply, today) {
   return { items, unread: Number.isInteger(reply?.unread) ? reply.unread : 0 };
 }
 
-if (typeof module !== 'undefined') module.exports = { daysLeft, status, label, matches, usableFood, suggest, fromReceipt, estimate, isRisky, canFreeze, freeze, thaw, hint };
+if (typeof module !== 'undefined') module.exports = { daysLeft, status, label, matches, usableFood, suggest, fromReceipt, estimate, isRisky, canFreeze, freeze, thaw, hint, guessType };

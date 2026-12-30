@@ -152,7 +152,7 @@ test.describe('page', { concurrency: 4 }, () => {
       p.press('Used up Eggs');
       await p.settle();
       const gone = p.names('food');
-      p.press('Undo: put back Eggs');
+      p.press('Undo');
       await p.settle();
       return { before, gone, after: p.names('food'), eggs: window.fake.store.get('items/c') };
     }, r => {
@@ -236,15 +236,69 @@ test.describe('page', { concurrency: 4 }, () => {
     p.press('Thawed');
     await p.settle();
     out.push(badge());
+    const hidden = p.all('#food input').length;
+    p.press('Edit Chicken breast');
     p.fill(p.all('#food input[type=date]')[0], p.day(-2));
     await p.settle();
-    out.push(badge(), p.all('#food .hint')[0].textContent, p.all('#food button').map(b => b.textContent));
+    out.push(badge(), p.all('#food .hint')[0].textContent, p.all('#food button').map(b => b.textContent), hidden);
     return out;
   }, r => {
     assert.deepEqual(r.slice(0, 4), ['about 1 day left', 'frozen, about 270 days left', 'about 1 day left', '2 days past date']);
     assert.match(r[4], /Throw it out\.$/);
-    assert.deepEqual(r[5], ['Remove']);
+    assert.deepEqual(r[5], ['Edit', 'Remove']);
+    assert.equal(r[6], 0);
   });
+
+  ui('something used up can go on the shopping list, once', { docs: { 'items/a': { name: 'Milk', type: 'food', qty: '2', expires: '2099-01-01' }, 'shopping/s': { name: 'milk', type: 'food', got: true } } }, async p => {
+    const count = p.all('#food .what')[0].textContent;
+    p.press('Used up Milk');
+    await p.settle();
+    p.press('Buy again');
+    await p.settle();
+    return { count, items: p.saved(), shopping: p.saved('shopping/'), bar: p.all('#bar').length };
+  }, r => {
+    assert.match(r.count, /^Milk × 2/);
+    assert.deepEqual(r.items, []);
+    assert.deepEqual(r.shopping, [{ name: 'milk', type: 'food', got: false }]);
+    assert.equal(r.bar, 0);
+  });
+
+  ui('ticked shopping moves to the inventory with a typical date', {}, async p => {
+    for (const name of ['Milk', 'Dish soap', 'Eggs']) {
+      p.fill(document.getElementById('shop-name'), name);
+      p.press('Add to list');
+      await p.settle();
+    }
+    const listed = p.all('#shop li').map(li => li.textContent);
+    for (const i of [0, 2]) { p.all('#shop input')[i].click(); await p.settle(); }
+    p.press('Put 2 ticked in my inventory');
+    await p.settle();
+    return { listed, left: p.saved('shopping/').map(s => s.name), food: p.names('food'), supplies: p.names('supply'), items: p.saved(), week: p.day(7) };
+  }, r => {
+    assert.deepEqual(r.listed, ['Dish soap', 'Eggs', 'Milk']);
+    assert.deepEqual([r.left, r.food, r.supplies], [['Eggs'], ['Milk'], ['Dish soap']]);
+    assert.deepEqual(r.items.find(i => i.name === 'Milk'), { name: 'Milk', type: 'food', qty: '1', expires: r.week, estimated: true });
+  });
+
+  ui('buying something takes it off the shopping list, whichever way it was added',
+    { docs: { 'shopping/a': { name: 'cheese', type: 'food', got: false }, 'shopping/b': { name: 'butter', type: 'food', got: false }, 'shopping/c': { name: 'rice', type: 'food', got: false } },
+      reply: { items: [{ name: 'Cheddar cheese', days: 20 }, { name: 'Peanut butter', days: null }] } },
+    async p => {
+      p.scan();
+      await p.settle();
+      p.press('Add 2 items');
+      await p.settle();
+      p.fill(document.getElementById('item-name'), 'Brown rice');
+      p.press('Add');
+      await p.settle();
+      return p.saved('shopping/').map(s => s.name);
+    }, r => assert.deepEqual(r, ['butter']));
+
+  ui('a missing ingredient goes on the shopping list from the recipe', { docs: { 'items/a': { name: 'Eggs', type: 'food', qty: '6', expires: '' }, 'items/b': { name: 'Spinach', type: 'food', qty: '1', expires: '' } } }, async p => {
+    p.press('Put cheese on shopping list');
+    await p.settle();
+    return [p.saved('shopping/').map(s => s.name), p.all('#cook button').length, p.text('cook').includes('You still need: cheese')];
+  }, r => assert.deepEqual(r, [['cheese'], 0, true]));
 
   const scanned = { 'drafts/receipt': { unread: 0, items: [
     { id: 'x1', name: 'Milk', type: 'food', qty: '1', expires: '2099-01-01' }, { id: 'x2', name: 'Bread', type: 'food', qty: '1', expires: '' }] } };
