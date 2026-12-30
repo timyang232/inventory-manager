@@ -344,6 +344,36 @@ test.describe('page', { concurrency: 4 }, () => {
     return { bar, back, items: p.saved().map(i => i.name), shopping: p.saved('shopping/').map(s => s.name) };
   }, r => assert.deepEqual(r, { bar: '2 items removed.', back: 3, items: ['Eggs'], shopping: ['Spinach', 'Feta'] }));
 
+  ui('a date corrected on a receipt is used the next time', { docs: { 'items/y': { name: 'Yogurt', type: 'food', qty: '1', expires: '2099-01-01' } }, reply: { items: [{ name: 'Yogurt', days: 7 }] } }, async p => {
+    p.scan();
+    await p.settle();
+    const note = p.all('#found .hint')[0].textContent;
+    p.fill(p.all('#found input[type=date]')[0], p.day(14));
+    p.press('Add 1 item');
+    await p.settle();
+    p.fill(document.getElementById('item-name'), 'yogurt');
+    return { note, saved: Object.keys(p.saved().find(i => i.expires === p.day(14))).sort(), next: document.getElementById('item-expires').value, want: p.day(14) };
+  }, r => {
+    assert.match(r.note, /Already in your list: Yogurt/);
+    assert.deepEqual(r.saved, ['estimated', 'expires', 'name', 'qty', 'type']);
+    assert.equal(r.next, r.want);
+  });
+
+  ui('everything fits a narrow phone', {
+    docs: { ...kitchen, 'drafts/meals': { date: new Date().toLocaleDateString('sv'), ...omelette },
+      'items/d': { name: 'Boneless skinless chicken thighs family pack', type: 'food', qty: '2', expires: new Date().toLocaleDateString('sv'), estimated: true },
+      'shopping/s': { name: 'Extra virgin olive oil from the market', type: 'food', got: true } },
+    reply: { items: [{ name: 'Spinach', days: 3 }] },
+  }, async p => {
+    document.documentElement.style.width = '360px'; // Chrome's own window can't be this narrow
+    p.press('Edit Boneless skinless chicken thighs family pack');
+    p.press('Cooked Feta omelette');
+    p.press('Used up Eggs');
+    p.scan();
+    await p.settle();
+    return p.all('body *').filter(e => e.getBoundingClientRect().right > 361 && !e.closest('#bar')).map(e => `${e.tagName} ${e.id || e.textContent.slice(0, 30)}`);
+  }, wide => assert.deepEqual(wide, []));
+
   ui('yesterday\'s ideas are not shown today', { docs: { ...kitchen, 'drafts/meals': { date: '2020-01-01', ...omelette } } },
     async p => p.all('#cook strong').map(e => e.textContent), cards => assert.ok(cards.length && !cards.includes('Feta omelette')));
 
@@ -372,6 +402,73 @@ test.describe('page', { concurrency: 4 }, () => {
     await p.settle();
     return [before, p.all('#review').length];
   }, r => assert.deepEqual(r, [2, 0]));
+
+  ui('a row finished on another device goes away even while a row is being edited', { docs: scanned }, async p => {
+    const [milk, bread] = p.all('#found input[aria-label="Item name"]');
+    bread.focus();
+    bread.value = 'Rye bread';
+    window.fake.store.set('drafts/receipt', { unread: 0, items: [{ id: 'x2', name: 'Bread', type: 'food', qty: '1', expires: '' }] });
+    window.fake.notify();
+    await p.settle();
+    const during = p.found();
+    bread.dispatchEvent(new Event('change', { bubbles: true }));
+    bread.blur();
+    await p.settle();
+    return { during, draft: p.saved('drafts/')[0].items.map(i => i.name), gone: !milk.isConnected };
+  }, r => assert.deepEqual(r, { during: ['Rye bread'], draft: ['Rye bread'], gone: true }));
+
+  ui('a receipt whose copy could not be saved stays on screen', { reply: { items: [{ name: 'Milk', days: 7 }] } }, async p => {
+    window.fake.failing = true;
+    p.scan();
+    await p.settle();
+    window.fake.notify();
+    await p.settle();
+    return [p.found(), p.text('message')];
+  }, ([found, message]) => {
+    assert.deepEqual(found, ['Milk']);
+    assert.match(message, /Couldn't save your scanned receipt/);
+  });
+
+  ui('undo stays within reach while a receipt waits', { docs: { ...scanned, ...kitchen } }, async p => {
+    p.press('Used up Feta');
+    await p.settle();
+    const bar = document.getElementById('bar').getBoundingClientRect(), add = document.getElementById('save-found').getBoundingClientRect();
+    p.press('Undo');
+    await p.settle();
+    return { apart: bar.bottom <= add.top || bar.top >= add.bottom, seen: bar.top >= 0 && bar.bottom <= innerHeight, names: p.names('food') };
+  }, r => assert.deepEqual(r, { apart: true, seen: true, names: ['Eggs', 'Feta', 'Spinach'] }));
+
+  ui('the links on top jump to each list', { docs: Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`items/${i}`, { name: `Item ${i}`, type: 'food', qty: '1', expires: '' }])) }, async p => {
+    p.press('Food');
+    return [Math.round(document.getElementById('food-title').getBoundingClientRect().top), document.activeElement.id];
+  }, r => assert.deepEqual(r, [0, 'food-title']));
+
+  ui('typing the next item while the last one is saving loses nothing', {}, async p => {
+    const name = document.getElementById('item-name');
+    p.fill(name, 'Milk');
+    p.press('Add');
+    name.value = 'Bread';
+    await p.settle();
+    return [name.value, p.names('food')];
+  }, r => assert.deepEqual(r, ['Bread', ['Milk']]));
+
+  ui('the keyboard stays where it was when the lists are redrawn', { docs: { ...kitchen, 'shopping/s': { name: 'Tea', type: 'food', got: false } } }, async p => {
+    const at = () => document.activeElement.ariaLabel || document.activeElement.id;
+    const cooked = p.all('#cook button').find(b => b.textContent === 'Cooked it');
+    cooked.focus();
+    const before = at();
+    window.fake.notify();
+    await p.settle();
+    const after = at();
+    p.press(before);
+    p.all('.finish button')[1].focus();
+    p.press('Cancel');
+    const cancelled = at();
+    p.all('#shop input')[0].focus();
+    p.all('#shop input')[0].click();
+    await p.settle();
+    return { same: before === after && before !== '', cancelled, shop: at() };
+  }, r => assert.deepEqual(r, { same: true, cancelled: 'cook-title', shop: 'Tea' }));
 
   ui('discarding a scanned receipt saves nothing', { docs: scanned }, async p => {
     p.press('Discard');

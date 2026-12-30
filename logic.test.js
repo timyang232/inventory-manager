@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { daysLeft, status, label, matches, usableFood, suggest, fromReceipt, estimate, isRisky, canFreeze, freeze, thaw, hint, guessType, atHand, mealsPrompt, fromMeals } = require('./logic.js');
+const { daysLeft, status, label, matches, usableFood, suggest, fromReceipt, estimate, isRisky, canFreeze, freeze, thaw, hint, guessType, atHand, mealsPrompt, fromMeals, lesson } = require('./logic.js');
 
 const today = '2026-12-29';
 const food = (name, expires = '') => ({ name, expires, type: 'food', qty: 1 });
@@ -34,7 +34,10 @@ test('meat past its date is never called fine, other food is not called dangerou
   assert.ok(isRisky(food('Ground beef')) && isRisky(food('Leftover chili')) && !isRisky(food('Milk')));
   assert.match(hint(food('Salmon fillets', past), today), /Throw it out\.$/);
   assert.match(hint({ ...food('Salmon', past), estimated: true }, today), /unless the package shows a later date/);
-  assert.match(hint(food('Bread', past), today), /Look and smell/);
+  assert.match(hint(food('Bread', past), today), /^Often still fine/);
+  for (const name of ['Ham', 'Smoked salmon', 'Chicken salad', 'Meatballs']) assert.match(hint(food(name, past), today), /^If it has meat, fish/, name);
+  assert.match(hint(food('Chicken thighs family pack', past), today), /Throw it out\.$/);
+  assert.match(hint(food('Frozen shrimp', past), today), /stays safe/);
   assert.match(hint({ ...food('Salmon', past), frozen: true }, today), /stays safe/);
   assert.equal(hint(food('Salmon', today), today), '');
   assert.equal(hint({ ...food('Batteries', past), type: 'supply' }, today), '');
@@ -62,6 +65,12 @@ test('ingredients match whole words, ignoring plurals', () => {
   assert.ok(!matches('Peanut butter', 'butter') && !matches('Oat milk', 'milk'));
   assert.ok(matches('Peanut butter', 'peanut butter'));
   assert.ok(!matches('Milk', '7')); // nothing to look for matches nothing
+  for (const [item, need] of [['Ice cream', 'cream'], ['Chicken broth', 'chicken'], ['Egg noodles', 'eggs'], ['Chocolate milk', 'milk']]) {
+    assert.ok(!matches(item, need), item);
+  }
+  for (const [item, need] of [['Boneless chicken thighs, family pack', 'chicken'], ['Tomatoes, canned', 'tomato'], ['Spaghetti', 'pasta'], ['Sharp cheddar', 'cheese'], ['Chicken breast', 'chicken breast'], ['Large eggs', 'Eggs, large']]) {
+    assert.ok(matches(item, need), item);
+  }
 });
 
 test('things for the house are told from food', () => {
@@ -107,6 +116,19 @@ test('an unreadable, future or long-past purchase date falls back to today', () 
   for (const purchased of [null, undefined, 'smudged', '2027-02-01', '2025-12-27']) {
     const { items } = fromReceipt({ purchased, items: [{ name: 'Milk', days: 7 }] }, today);
     assert.equal(items[0].expires, '2027-01-05', String(purchased));
+  }
+});
+
+test('a corrected date is remembered, but never for risky food', () => {
+  const learned = lesson(food('Greek Yogurts', '2027-01-12'), '2027-01-05', today);
+  assert.deepEqual(learned, { 'greek yogurt': 14 });
+  assert.equal(estimate('greek yogurt', today, learned), '2027-01-12');
+  assert.equal(estimate('Yogurt', today, learned), '2027-01-05');
+  const { items } = fromReceipt({ purchased: '2026-12-28', items: [{ name: 'Greek yogurt', days: 7 }] }, today, learned);
+  assert.equal(items[0].expires, '2027-01-11');
+  for (const [item, suggested] of [[food('Chicken breast', '2027-01-12'), ''], [food('Milk', '2027-01-05'), '2027-01-05'], [food('Milk'), '2027-01-05'],
+    [food('Milk', '2026-12-01'), ''], [food('Milk', '2062-01-01'), ''], [{ ...food('Tape', '2027-01-12'), type: 'supply' }, '']]) {
+    assert.equal(lesson(item, suggested, today), undefined, `${item.name} ${item.expires}`);
   }
 });
 

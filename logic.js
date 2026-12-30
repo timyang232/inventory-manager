@@ -42,12 +42,25 @@ const words = text =>
   (text.toLowerCase().match(/\p{L}+/gu) ?? []).map(w =>
     w.replace(/ies$/, 'y').replace(/(o|sh|ch)es$/, '$1').replace(/s$/, ''));
 
-// "Peanut butter" is no butter and "Oat milk" no milk, unless that is what was asked for.
-const PLANT = words('peanut almond cashew oat soy coconut');
-const matches = (itemName, need) => {
-  const have = words(itemName), want = words(need);
-  return want.length > 0 && want.every(w => have.includes(w)) && !PLANT.some(p => have.includes(p) && !want.includes(p));
+// "Peanut butter" is no butter and "Ice cream" no cream, unless that is what was asked for.
+const NOT_THE_SAME = words('peanut almond cashew oat soy coconut ice chocolate powdered evaporated condensed');
+// Words after a food's name that don't change what it is ("Chicken breast", "Milk 1 gallon").
+const FORMS = new Set(words('breast thigh wing drumstick leg tender fillet filet portion patty cube piece chop loin tenderloin roast rib boneless skinless lean whole half gallon quart pint dozen large medium small family value organic fresh sliced slice shredded block stick loaf bag pack floret crown stalk bunch clove head roma cherry pound lb oz'));
+const PRESERVED = words('frozen canned dried smoked');
+const KIND = {
+  spaghetti: 'pasta', penne: 'pasta', macaroni: 'pasta', fusilli: 'pasta', linguine: 'pasta', rigatoni: 'pasta',
+  cheddar: 'cheese', mozzarella: 'cheese', parmesan: 'cheese', feta: 'cheese',
+  strawberry: 'berry', blueberry: 'berry', raspberry: 'berry', blackberry: 'berry',
 };
+
+// Whether an item is the wanted food. What it is comes last, so "Chicken broth" is no chicken.
+function matches(itemName, need) {
+  const have = words(itemName), want = words(need);
+  const core = list => list.findLast(w => !FORMS.has(w) && !PRESERVED.includes(w)) ?? list.at(-1);
+  const both = w => [w, KIND[w]];
+  return want.length > 0 && have.length > 0 && want.every(w => have.flatMap(both).includes(w))
+    && both(core(have)).includes(core(want)) && !NOT_THE_SAME.some(w => have.includes(w) && !want.includes(w));
+}
 
 // Used only when something bought without a receipt moves from the shopping list to the inventory.
 const SUPPLY = new Set(words('soap detergent softener paper towel tissue napkin foil wrap sponge battery bulb shampoo conditioner toothpaste toothbrush floss deodorant razor cleaner bleach wipe diaper trash garbage candle'));
@@ -75,9 +88,7 @@ const SHELF = [
   .sort((a, b) => b.name.length - a.name.length);
 
 // Words that change what a food is, so the table doesn't apply ("Peanut butter", "Canned salmon").
-const OTHER_FOOD = new Set([...PLANT, ...words('frozen canned dried powdered evaporated condensed smoked black instant vegan')]);
-// Words after a food's name that don't change what it is ("Chicken breast", "Milk 1 gallon").
-const FORMS = new Set(words('breast thigh wing drumstick leg tender fillet filet chop loin tenderloin roast rib boneless skinless lean whole half gallon quart pint dozen large medium small organic fresh sliced slice shredded block stick loaf bag pack floret crown stalk bunch clove head roma cherry pound lb oz'));
+const OTHER_FOOD = new Set([...NOT_THE_SAME, ...PRESERVED, ...words('black instant vegan')]);
 
 // The food must be named last ("Blueberry muffins" are not blueberries). No answer beats a wrong one.
 function shelf(name) {
@@ -90,10 +101,19 @@ function shelf(name) {
   return found;
 }
 
-const estimate = (name, today) => {
-  const days = shelf(name)?.days;
+// `learned` maps a food to the days its owner's own corrections gave it, and wins over the table.
+const learnKey = name => words(name).join(' ');
+const estimate = (name, today, learned = {}) => {
+  const days = learned[learnKey(name)] ?? shelf(name)?.days;
   return days ? addDays(today, days) : '';
 };
+
+// What a corrected date teaches. Risky food always keeps its cautious time, and a slip of the year teaches nothing.
+function lesson({ name, type, expires }, suggested, today) {
+  const days = daysLeft({ expires }, today);
+  if (type !== 'food' || !learnKey(name) || !expires || expires === suggested || shelf(name)?.risky || days < 1 || days > 730) return undefined;
+  return { [learnKey(name)]: days };
+}
 
 const isRisky = item => !item.frozen && !!shelf(item.name)?.risky;
 
@@ -105,7 +125,8 @@ const thaw = (item, today) => ({ frozen: false, estimated: true, expires: estima
 
 function hint(item, today) {
   if (item.type !== 'food' || daysLeft(item, today) >= 0) return '';
-  if (item.frozen) return 'Food kept frozen stays safe, but it may taste less fresh by now.';
+  if (item.frozen || words(item.name).includes('frozen')) return 'Food kept frozen stays safe, but it may taste less fresh by now.';
+  if (!shelf(item.name)) return 'If it has meat, fish or cooked leftovers in it, throw it out. Otherwise look and smell before you decide.';
   if (!isRisky(item)) return 'Often still fine after its date. Look and smell before you throw it away.';
   return `Meat, fish and leftovers can make you ill without smelling bad, so don't taste it to check. Throw it out${
     item.estimated ? ', unless the package shows a later date.' : '.'}`;
@@ -149,16 +170,18 @@ List each product once, adding up repeated lines. Skip totals, tax, discounts, d
 const addDays = (date, days) => new Date(Date.parse(date) + days * 864e5).toISOString().slice(0, 10);
 
 // Claude's reading can be wrong or malformed, so keep only what fits the app's own item shape.
-function fromReceipt(reply, today) {
+function fromReceipt(reply, today, learned = {}) {
   const age = -daysLeft({ expires: reply?.purchased }, today);
   const bought = age >= 0 && age <= 30 ? reply.purchased : today; // anything else is likely a misread date
   const items = (Array.isArray(reply?.items) ? reply.items : []).map(i => {
-    const dated = Number.isFinite(i?.days) && i.days >= 0 && i.days <= 3650;
+    const name = String(i?.name ?? '').trim().slice(0, 80);
+    const days = i?.type === 'supply' ? i?.days : learned[learnKey(name)] ?? i?.days;
+    const dated = Number.isFinite(days) && days >= 0 && days <= 3650;
     return {
-      name: String(i?.name ?? '').trim().slice(0, 80),
+      name,
       type: i?.type === 'supply' ? 'supply' : 'food',
       qty: String(Math.max(1, Math.round(i?.qty) || 1)),
-      expires: dated ? addDays(bought, Math.round(i.days)) : '',
+      expires: dated ? addDays(bought, Math.round(days)) : '',
       estimated: dated,
     };
   }).filter(i => i.name);
@@ -191,4 +214,4 @@ const fromMeals = reply => {
     .filter(m => m.name && m.how && m.needs.length);
 };
 
-if (typeof module !== 'undefined') module.exports = { daysLeft, status, label, matches, usableFood, suggest, fromReceipt, estimate, isRisky, canFreeze, freeze, thaw, hint, guessType, atHand, mealsPrompt, fromMeals };
+if (typeof module !== 'undefined') module.exports = { daysLeft, status, label, matches, usableFood, suggest, fromReceipt, estimate, isRisky, canFreeze, freeze, thaw, hint, guessType, atHand, mealsPrompt, fromMeals, lesson };

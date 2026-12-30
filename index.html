@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Household inventory</title>
-<meta name="claude:search" content="A household inventory tracker for food and supplies. Add items by hand or from a photo of a receipt, with a quantity and expiry date, see what is expired or about to expire, and get meal ideas from the food on hand. A plain list with a short form on top. Also known as a pantry tracker, fridge tracker or food expiry app.">
+<meta name="claude:search" content="A household inventory tracker for food and supplies. Add items by hand or from a photo of a receipt, with a quantity and expiry date, see what is past its date or about to be, freeze food in time, get meal ideas from Claude for the food on hand, and keep a shopping list. A plain page with a short form on top. Also known as a pantry tracker, fridge tracker or food expiry app.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
   :root {
@@ -33,7 +33,7 @@
   form button:not([type=button]) { background: var(--accent); color: var(--card); border-color: var(--accent); padding-inline: 20px; }
   button:disabled { opacity: .5; cursor: default; }
   #bar { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; align-items: center; width: max-content; max-width: calc(100% - 32px); box-sizing: border-box; padding: 8px 8px 8px 16px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 2px 12px #0006; }
-  #review:not([hidden]) ~ #bar { display: none; }
+  #review:not([hidden]) ~ #bar { bottom: auto; top: 16px; } /* the review has its own buttons at the bottom */
   #bar span { overflow-wrap: anywhere; }
   #bar button { flex: none; }
   li { margin-bottom: 8px; }
@@ -49,6 +49,8 @@
   .what { flex: 1 1 0; min-width: 0; }
   .name { font-weight: 600; overflow-wrap: anywhere; }
   .link { min-height: 32px; padding: 0 8px; border: 0; background: none; color: var(--accent); font-size: .85rem; text-decoration: underline; }
+  nav .link { min-height: 44px; font-size: 1rem; }
+  nav .link:first-child { padding-left: 0; }
   .edit { flex: 1 1 100%; display: flex; gap: 8px; }
   .edit label:first-child { flex: none; }
   .edit label:last-child { flex: 0 1 200px; }
@@ -76,6 +78,7 @@
 <h1>Household inventory</h1>
 <p id="summary" role="status">Loading your list…</p>
 <p id="message" role="alert"></p>
+<nav aria-label="Jump to" class="actions"><button type="button" class="link" data-to="cook-title">Cook</button><button type="button" class="link" data-to="shop-title">Shopping</button><button type="button" class="link" data-to="food-title">Food</button><button type="button" class="link" data-to="supply-title">Supplies</button></nav>
 
 <p><button id="scan" type="button" hidden>Scan a receipt</button> <span id="scan-status" class="muted" role="status"></span></p>
 <input id="photo" type="file" multiple hidden>
@@ -96,12 +99,12 @@
 </form>
 <div id="bar" role="status" hidden><span id="gone"></span> <button id="undo" type="button">Undo</button> <button id="again" type="button">Buy again</button></div>
 
-<h2>What to cook today</h2>
+<h2 id="cook-title" tabindex="-1">What to cook today</h2>
 <p><button id="ideas" type="button" hidden>Ask Claude for meal ideas</button> <span id="ideas-status" class="muted" role="status"></span></p>
 <ul id="cook"></ul>
 <p id="search"></p>
 
-<h2>Shopping list</h2>
+<h2 id="shop-title" tabindex="-1">Shopping list</h2>
 <form id="shop-form">
   <label>Buy next time <input id="shop-name" required maxlength="80" pattern=".*\S.*" autocomplete="off"></label>
   <button>Add to list</button>
@@ -109,10 +112,10 @@
 <ul id="shop"></ul>
 <p id="ticked" class="actions" hidden><button id="move-ticked" type="button"></button> <button id="clear-ticked" type="button">Clear ticked</button></p>
 
-<h2>Food</h2>
+<h2 id="food-title" tabindex="-1">Food</h2>
 <ul id="food"></ul>
 
-<h2>Supplies</h2>
+<h2 id="supply-title" tabindex="-1">Supplies</h2>
 <ul id="supply"></ul>
 
 <script src="logic.js"></script>
@@ -129,6 +132,7 @@ const el = (tag, props, ...children) => {
 let db, sample, loaded = false;
 let items = [], shopping = [], removed = []; // removed: what Undo would put back
 let meals = {}; // Claude's ideas and the day they were made for
+let learned = {}; // days each food keeps, from corrected dates
 let cooked; // name of the meal whose finished ingredients are being ticked
 const rows = new Map(); // item id -> its row, reused so a sync never resets a field in use
 
@@ -186,6 +190,13 @@ function row(id) {
   } }, el('div', { className: 'what' }, name, count, el('div', {}, badge, toggle)), cold, used, editor, hintLine);
 }
 
+const learn = async (item, suggestedDate) => {
+  const news = lesson(item, suggestedDate, today());
+  if (!news) return;
+  learned = { ...learned, ...news };
+  await write(`the date for ${item.name}`, () => db.doc('drafts/dates').set({ days: learned }));
+};
+
 const onList = name => shopping.find(s => matches(s.name, name) && matches(name, s.name));
 
 // Doing this twice changes nothing, and wanting something again takes its tick off.
@@ -201,17 +212,24 @@ async function bought(name) {
   for (const s of shopping.filter(s => matches(name, s.name))) await write(s.name, () => db.doc(`shopping/${s.id}`).delete());
 }
 
+// Replaces a list's rows without dropping keyboard users back to the top of the page.
+function redraw(box, nodes) {
+  const nameOf = e => e.ariaLabel || e.textContent;
+  const had = box.contains(document.activeElement) && nameOf(document.activeElement);
+  box.replaceChildren(...nodes);
+  if (had) ([...box.querySelectorAll('button, input')].find(e => nameOf(e) === had) ?? $(`${box.id}-title`)).focus();
+}
+
 function renderShopping() {
-  const focused = document.activeElement.id;
-  $('shop').replaceChildren(...[...shopping].sort((a, b) => a.name.localeCompare(b.name)).map(s =>
+  redraw($('shop'), [...shopping].sort((a, b) => a.name.localeCompare(b.name)).map(s =>
     el('li', {}, el('label', { className: 'buy' },
-      el('input', { type: 'checkbox', id: `buy-${s.id}`, checked: s.got, onchange: ({ target }) =>
+      el('input', { type: 'checkbox', ariaLabel: s.name, checked: s.got, onchange: ({ target }) =>
         write(s.name, () => db.doc(`shopping/${s.id}`).update({ got: target.checked })) }),
       el('span', { textContent: s.name })))));
   const ticked = shopping.filter(s => s.got).length;
   $('ticked').hidden = !ticked;
   $('move-ticked').textContent = `Put ${ticked} ticked in my inventory`;
-  if (focused.startsWith('buy-')) $(focused)?.focus();
+
 }
 
 function render() {
@@ -267,7 +285,7 @@ function renderCook() {
   if (cooked && $('cook').querySelector('.finish')) return; // don't reset ticks while they are being made
   const mine = meals.date === today() ? fromMeals(meals).map(m => atHand(m, items, today())).filter(m => m.uses.length) : [];
   const ideas = mine.length ? mine : suggest(items, today());
-  $('cook').replaceChildren(...ideas.map(r => el('li', {},
+  redraw($('cook'), ideas.map(r => el('li', {},
     el('strong', { textContent: r.name }), r.minutes ? el('span', { className: 'muted', textContent: ` · ${r.minutes} minutes` }) : '',
     el('p', { textContent: r.how }),
     el('p', { className: 'muted', textContent: `Uses: ${r.uses.map(i => `${i.name} (${label(i, today())})`).join(', ')}` }),
@@ -291,12 +309,18 @@ function renderCook() {
     : ['Add some food to get ideas.']));
 }
 
+document.querySelector('nav').onclick = ({ target }) => {
+  if (!target.dataset.to) return;
+  $(target.dataset.to).scrollIntoView();
+  $(target.dataset.to).focus({ preventScroll: true });
+};
+
 // Fills in a typical date for food the table knows, but never over a date the person typed.
 let suggested = '';
 $('item-name').onchange = $('item-type').onchange = () => {
   const field = $('item-expires');
   if (field.value && field.value !== suggested) return;
-  suggested = $('item-type').value === 'food' ? estimate($('item-name').value, today()) : '';
+  suggested = $('item-type').value === 'food' ? estimate($('item-name').value, today(), learned) : '';
   field.value = suggested;
   $('item-note').textContent = suggested ? 'This date is a cautious estimate. If the package shows a date, use that.' : '';
 };
@@ -309,11 +333,13 @@ $('add').onsubmit = async event => {
   item.name = item.name.trim();
   if (!item.name) return;
   item.estimated = !!item.expires && item.expires === suggested;
+  const before = suggested, typed = JSON.stringify([...new FormData(form)]);
   $('add-button').disabled = true;
-  // The form is cleared only once the item is saved, so a failed save loses nothing.
+  // The form is cleared only once the item is saved, and only if nothing new was typed meanwhile.
   if (await write(item.name, () => db.collection('items').add(item))) {
-    form.reset();
+    if (JSON.stringify([...new FormData(form)]) === typed) form.reset();
     await bought(item.name);
+    await learn(item, before);
   }
   $('add-button').disabled = false;
   form.elements.name.focus();
@@ -330,12 +356,12 @@ $('again').onclick = eachRemoved(({ name, type }) => wantAgain(name, type));
 $('shop-form').onsubmit = async event => {
   event.preventDefault();
   const name = $('shop-name').value.trim();
-  if (await wantAgain(name, guessType(name))) event.target.reset();
+  if (await wantAgain(name, guessType(name)) && $('shop-name').value.trim() === name) event.target.reset();
 };
 
 $('move-ticked').onclick = async () => {
   for (const s of shopping.filter(s => s.got)) {
-    const type = s.type ?? guessType(s.name), expires = type === 'food' ? estimate(s.name, today()) : '';
+    const type = s.type ?? guessType(s.name), expires = type === 'food' ? estimate(s.name, today(), learned) : '';
     // Same id in both lists, so a retry after a failure can't add it twice.
     if (!await write(s.name, () => db.doc(`items/${s.id}`).set({ name: s.name, type, qty: '1', expires, estimated: !!expires }))) return;
     if (!await write(s.name, () => db.doc(`shopping/${s.id}`).delete())) return;
@@ -379,7 +405,9 @@ const CLAUDE_ERRORS = {
 // The scanned list is kept in the store until it is added or discarded, so closing the page loses
 // nothing and a receipt photographed on the phone can be checked on the computer.
 const draft = () => db.doc('drafts/receipt');
-let draftWrites = 0, unreadLines = 0;
+let draftWrites = 0, unsaved = false, unreadLines = 0;
+let stored = { items: [] }; // the draft as the store last reported it
+let confirmed = new Set(); // ids the store has confirmed holding
 const readFound = () => [...$('found').children].map(li => li.read());
 const asText = list => JSON.stringify(list.map(i => [i.id, i.name, i.type, i.qty, i.expires]));
 
@@ -387,8 +415,9 @@ async function keepDraft() {
   showReview();
   draftWrites++;
   const list = readFound();
-  await write('your scanned receipt', () => (list.length ? draft().set({ items: list, unread: unreadLines }) : draft().delete()));
+  unsaved = !await write('your scanned receipt', () => (list.length ? draft().set({ items: list, unread: unreadLines }) : draft().delete()));
   draftWrites--;
+  applyDraft();
 }
 
 function showReview() {
@@ -401,9 +430,22 @@ function showReview() {
 }
 
 function draftChanged(snap) {
-  // This page's own unfinished writes are newer than what the store reports, and a row being edited stays put.
-  if (draftWrites || $('found').contains(document.activeElement)) return;
-  const { items: list = [], unread = 0 } = snap.data() ?? {};
+  stored = { items: [], ...snap.data() };
+  if (!snap.metadata.hasPendingWrites) {
+    // Rows added or skipped on another device are finished here too, even mid-edit, or saving would bring them back.
+    const now = new Set(stored.items.map(i => i.id));
+    const finished = [...$('found').children].filter(li => confirmed.has(li.read().id) && !now.has(li.read().id));
+    finished.forEach(li => li.remove());
+    if (finished.length) showReview();
+    confirmed = now;
+  }
+  applyDraft();
+}
+
+function applyDraft() {
+  // This page's own unsaved changes are newer than what the store reports, and a row being edited stays put.
+  if (draftWrites || unsaved || $('found').contains(document.activeElement)) return;
+  const { items: list, unread = 0 } = stored;
   if (asText(list) === asText(readFound())) return;
   unreadLines = unread;
   $('found').replaceChildren(...list.map(foundRow));
@@ -422,18 +464,24 @@ function foundRow(item) {
     li.remove();
     keepDraft();
   } });
+  const have = items.find(i => matches(i.name, item.name) && matches(item.name, i.name));
   const li = el('li', {
     className: 'found',
+    suggested: item.suggested ?? item.expires,
     onchange: keepDraft,
     read: () => ({
       id: item.id,
       ...Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value.trim()])),
       estimated: !!item.estimated && fields.expires.value === item.expires,
+      suggested: li.suggested, // the date Claude gave, so a correction is recognised even after a reload
     }),
-  }, fields.name, skip, fields.type, fields.qty, fields.expires);
+  }, fields.name, skip, fields.type, fields.qty, fields.expires,
+  have ? el('p', { className: 'hint', textContent: `Already in your list: ${have.name}, ${label(have, today())}.` }) : '');
   return li;
 }
 
+
+$('found').addEventListener('focusout', () => setTimeout(applyDraft));
 
 $('scan').onclick = () => $('photo').click();
 
@@ -446,7 +494,7 @@ $('photo').onchange = async ({ target }) => {
   $('scan-status').textContent = 'Reading your receipt. This can take a minute…';
   let done = '';
   try {
-    const { items: found, unread } = fromReceipt(await sample.json(RECEIPT_PROMPT, { images }), today());
+    const { items: found, unread } = fromReceipt(await sample.json(RECEIPT_PROMPT, { images }), today(), learned);
     if (found.length) {
       unreadLines = unread;
       $('found').append(...found.map(item => foundRow({ id: db.collection('items').doc().id, ...item })));
@@ -468,10 +516,11 @@ $('review').onsubmit = async event => {
   draftWrites++;
   for (const li of [...$('found').children]) {
     if (!li.isConnected) continue; // skipped while saving
-    const { id, ...item } = li.read();
+    const { id, suggested: guess, ...item } = li.read();
     if (!await write(item.name, () => db.doc(`items/${id}`).set(item))) break;
     li.remove();
     await bought(item.name);
+    await learn(item, guess);
   }
   const failed = $('message').textContent;
   await keepDraft();
@@ -519,6 +568,7 @@ async function start() {
     if (loaded) renderCook();
   }, () => {});
 
+  db.doc('drafts/dates').onSnapshot(snap => { learned = snap.data()?.days ?? {}; }, () => {});
   db.doc('drafts/meals').onSnapshot(snap => {
     meals = snap.data() ?? {};
     if (loaded) renderCook();
