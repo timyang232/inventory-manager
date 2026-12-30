@@ -31,11 +31,11 @@ const byExpiry = today => (a, b) =>
 
 const status = days => (days < 0 ? 'expired' : days <= SOON_DAYS ? 'soon' : 'ok');
 
-function label(days) {
-  if (days === Infinity) return 'no date';
-  const n = `${Math.abs(days)} day${Math.abs(days) === 1 ? '' : 's'}`;
-  if (days < 0) return `expired ${n} ago`;
-  return days === 0 ? 'use today' : `${n} left`;
+function label(item, today) {
+  const days = daysLeft(item, today);
+  const n = `${item.estimated ? 'about ' : ''}${Math.abs(days)} day${Math.abs(days) === 1 ? '' : 's'}`;
+  const text = days === Infinity ? 'no date' : days < 0 ? `${n} past date` : days === 0 ? 'use today' : `${n} left`;
+  return item.frozen ? `frozen, ${text}` : text;
 }
 
 const words = text =>
@@ -47,6 +47,64 @@ const matches = (itemName, need) => {
   const have = words(itemName);
   return words(need).every(w => have.includes(w));
 };
+
+// Cautious home storage times: [name, days in the fridge or cupboard, days in the freezer, risky once past date].
+// null means no fixed time (it depends on ripeness), 0 means it doesn't freeze well.
+// Sources: FDA cold storage chart (fda.gov/media/74435), NDSU Extension FN579, FoodKeeper brochure (FoodSafety.gov).
+const SHELF = [
+  ['chicken', 1, 270, true], ['turkey', 1, 270, true], ['beef', 3, 120, true], ['steak', 3, 120, true],
+  ['pork', 3, 120, true], ['lamb', 3, 120, true], ['ground beef', 1, 90, true], ['ground turkey', 1, 90, true],
+  ['ground chicken', 1, 90, true], ['ground pork', 1, 90, true], ['ground lamb', 1, 90, true],
+  ['fish', 1, 60, true], ['salmon', 1, 60, true], ['cod', 1, 180, true], ['tilapia', 1, 180, true], ['shrimp', 1, 90, true],
+  ['bacon', 7, 30, true], ['sausage', 1, 30, true], ['deli meat', 3, 30, true], ['hot dog', 14, 30, true], ['leftover', 3, 60, true],
+  ['egg', 21, 0], ['milk', 7, 90], ['yogurt', 7, 30], ['butter', 30, 180], ['tofu', 7, 150],
+  ['cheese', 21, 180], ['cheddar', 21, 180], ['parmesan', 21, 180], ['mozzarella', 7, 180], ['feta', 7, 180], ['cream cheese', 7, 180],
+  ['bread', 7, 90], ['tortilla', 4, 120],
+  ['spinach', 1, 300], ['kale', 1, 300], ['lettuce', 3, 0], ['broccoli', 3, 300], ['carrot', 14, 300], ['celery', 7, 300],
+  ['pepper', 4, 180], ['cucumber', 4, 0], ['tomato', 7, 60], ['mushroom', 2, 300], ['zucchini', 4, 300],
+  ['onion', 14, 300], ['potato', 7, 0], ['garlic', 30, 30], ['parsley', 2, 90], ['basil', 7, 30],
+  ['apple', 21, 240], ['banana', null, 30], ['avocado', null, 0], ['grape', 7, 30], ['orange', 10, 0], ['lemon', 10, 0], ['lime', 10, 0],
+  ['berry', 1, 120], ['strawberry', 1, 120], ['blueberry', 1, 120], ['raspberry', 1, 120], ['blackberry', 1, 120], ['cherry', 1, 120],
+  ['peach', 3, 60], ['plum', 3, 0], ['melon', 2, 30], ['watermelon', 2, 30], ['cantaloupe', 2, 30],
+].map(([name, days, freezer, risky = false]) => ({ name: words(name), days, freezer, risky }))
+  .sort((a, b) => b.name.length - a.name.length);
+
+// Words that change what a food is, so the table doesn't apply ("Peanut butter", "Canned salmon").
+const OTHER_FOOD = new Set(words('peanut almond cashew oat soy coconut frozen canned dried powdered evaporated condensed smoked black instant vegan'));
+// Words after a food's name that don't change what it is ("Chicken breast", "Milk 1 gallon").
+const FORMS = new Set(words('breast thigh wing drumstick leg tender fillet filet chop loin tenderloin roast rib boneless skinless lean whole half gallon quart pint dozen large medium small organic fresh sliced slice shredded block stick loaf bag pack floret crown stalk bunch clove head roma cherry pound lb oz'));
+
+// The food must be named last ("Blueberry muffins" are not blueberries). No answer beats a wrong one.
+function shelf(name) {
+  const w = words(name);
+  if (w.includes('leftover') || w.includes('cooked')) return SHELF.find(s => s.name[0] === 'leftover');
+  if (w.some(x => OTHER_FOOD.has(x))) return undefined;
+  const ends = () => SHELF.find(s => s.name.every((x, i) => x === w[w.length - s.name.length + i]));
+  let found = ends();
+  while (!found && FORMS.has(w.at(-1))) { w.pop(); found = ends(); }
+  return found;
+}
+
+const estimate = (name, today) => {
+  const days = shelf(name)?.days;
+  return days ? addDays(today, days) : '';
+};
+
+const isRisky = item => !item.frozen && !!shelf(item.name)?.risky;
+
+// Freezing stops the clock but can't rescue food that is already past its date.
+const canFreeze = (item, today) =>
+  item.type === 'food' && !item.frozen && status(daysLeft(item, today)) === 'soon' && !!shelf(item.name)?.freezer;
+const freeze = (item, today) => ({ frozen: true, estimated: true, expires: addDays(today, shelf(item.name).freezer) });
+const thaw = (item, today) => ({ frozen: false, estimated: true, expires: estimate(item.name, today) || addDays(today, 1) });
+
+function hint(item, today) {
+  if (item.type !== 'food' || daysLeft(item, today) >= 0) return '';
+  if (item.frozen) return 'Food kept frozen stays safe, but it may taste less fresh by now.';
+  if (!isRisky(item)) return 'Often still fine after its date. Look and smell before you throw it away.';
+  return `Meat, fish and leftovers can make you ill without smelling bad, so don't taste it to check. Throw it out${
+    item.estimated ? ', unless the package shows a later date.' : '.'}`;
+}
 
 // Expired food is never suggested for cooking.
 const usableFood = (items, today) =>
@@ -78,7 +136,7 @@ Reply with only JSON in this shape:
 - name: a short everyday name with abbreviations spelled out, so "ORG BBY SPNCH" is "Baby spinach". No prices or product codes.
 - type: "food" for anything eaten or drunk, "supply" for other household goods.
 - qty: how many packages were bought. Use 1 for anything sold by weight.
-- days: how many days after purchase it is usually best used by, unopened and stored the normal way. Choose the cautious end. Use null for supplies and for anything that keeps longer than a year.
+- days: how many days after purchase it is usually best used by, unopened and stored the normal way. Choose the cautious end; for raw poultry, minced meat and fish that is 1 to 2 days, for steaks and roasts 3 to 5. Use null for supplies and for anything that keeps longer than a year.
 
 List each product once, adding up repeated lines. Skip totals, tax, discounts, deposits, voided or refunded lines, and things that are not food or household supplies. If this is not a receipt, reply with an empty items list.`;
 
@@ -88,13 +146,17 @@ const addDays = (date, days) => new Date(Date.parse(date) + days * 864e5).toISOS
 function fromReceipt(reply, today) {
   const age = -daysLeft({ expires: reply?.purchased }, today);
   const bought = age >= 0 && age <= 30 ? reply.purchased : today; // anything else is likely a misread date
-  const items = (Array.isArray(reply?.items) ? reply.items : []).map(i => ({
-    name: String(i?.name ?? '').trim().slice(0, 80),
-    type: i?.type === 'supply' ? 'supply' : 'food',
-    qty: String(Math.max(1, Math.round(i?.qty) || 1)),
-    expires: Number.isFinite(i?.days) && i.days >= 0 && i.days <= 3650 ? addDays(bought, Math.round(i.days)) : '',
-  })).filter(i => i.name);
+  const items = (Array.isArray(reply?.items) ? reply.items : []).map(i => {
+    const dated = Number.isFinite(i?.days) && i.days >= 0 && i.days <= 3650;
+    return {
+      name: String(i?.name ?? '').trim().slice(0, 80),
+      type: i?.type === 'supply' ? 'supply' : 'food',
+      qty: String(Math.max(1, Math.round(i?.qty) || 1)),
+      expires: dated ? addDays(bought, Math.round(i.days)) : '',
+      estimated: dated,
+    };
+  }).filter(i => i.name);
   return { items, unread: Number.isInteger(reply?.unread) ? reply.unread : 0 };
 }
 
-if (typeof module !== 'undefined') module.exports = { daysLeft, status, label, matches, usableFood, suggest, fromReceipt };
+if (typeof module !== 'undefined') module.exports = { daysLeft, status, label, matches, usableFood, suggest, fromReceipt, estimate, isRisky, canFreeze, freeze, thaw, hint };

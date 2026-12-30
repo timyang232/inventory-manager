@@ -203,6 +203,49 @@ test.describe('page', { concurrency: 4 }, () => {
       assert.deepEqual(r.saved, ['Bread', 'Milk']);
     });
 
+  ui('a typical date is filled in for known food, but never over a typed one', {}, async p => {
+    const [name, date] = ['item-name', 'item-expires'].map(id => document.getElementById(id));
+    p.fill(name, 'Milk');
+    const milk = date.value;
+    p.press('Add');
+    await p.settle();
+    const cleared = [date.value, p.text('item-note')];
+    p.fill(date, '2099-01-01');
+    p.fill(name, 'Milk');
+    p.press('Add');
+    await p.settle();
+    p.fill(name, 'Milk');
+    p.fill(name, 'Batteries');
+    return { milk, cleared, week: p.day(7), changed: date.value, saved: p.saved().map(i => [i.expires, i.estimated]) };
+  }, r => {
+    assert.equal(r.milk, r.week);
+    assert.deepEqual(r.cleared, ['', '']);
+    assert.deepEqual(r.saved, [[r.week, true], ['2099-01-01', false]]);
+    assert.equal(r.changed, '');
+  });
+
+  ui('freezing, thawing and correcting a date', {}, async p => {
+    window.fake.store.set('items/a', { name: 'Chicken breast', type: 'food', qty: '1', expires: p.day(1), estimated: true });
+    window.fake.notify();
+    await p.settle();
+    const badge = () => p.all('#food .badge')[0].textContent;
+    const out = [badge()];
+    p.press('Froze it');
+    await p.settle();
+    out.push(badge());
+    p.press('Thawed');
+    await p.settle();
+    out.push(badge());
+    p.fill(p.all('#food input[type=date]')[0], p.day(-2));
+    await p.settle();
+    out.push(badge(), p.all('#food .hint')[0].textContent, p.all('#food button').map(b => b.textContent));
+    return out;
+  }, r => {
+    assert.deepEqual(r.slice(0, 4), ['about 1 day left', 'frozen, about 270 days left', 'about 1 day left', '2 days past date']);
+    assert.match(r[4], /Throw it out\.$/);
+    assert.deepEqual(r[5], ['Remove']);
+  });
+
   const scanned = { 'drafts/receipt': { unread: 0, items: [
     { id: 'x1', name: 'Milk', type: 'food', qty: '1', expires: '2099-01-01' }, { id: 'x2', name: 'Bread', type: 'food', qty: '1', expires: '' }] } };
 
@@ -217,7 +260,7 @@ test.describe('page', { concurrency: 4 }, () => {
   }, r => {
     assert.deepEqual(r.found, ['Milk', 'Bread']);
     assert.deepEqual(r.kept, ['Milk', 'Rye bread']);
-    assert.deepEqual(r.saved, [{ name: 'Milk', type: 'food', qty: '1', expires: '2099-01-01' }, { name: 'Rye bread', type: 'food', qty: '1', expires: '' }]);
+    assert.deepEqual(r.saved, [{ name: 'Milk', type: 'food', qty: '1', expires: '2099-01-01', estimated: false }, { name: 'Rye bread', type: 'food', qty: '1', expires: '', estimated: false }]);
     assert.deepEqual(r.draft, []);
   });
 

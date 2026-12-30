@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { daysLeft, status, label, matches, usableFood, suggest, fromReceipt } = require('./logic.js');
+const { daysLeft, status, label, matches, usableFood, suggest, fromReceipt, estimate, isRisky, canFreeze, freeze, thaw, hint } = require('./logic.js');
 
 const today = '2026-12-29';
 const food = (name, expires = '') => ({ name, expires, type: 'food', qty: 1 });
@@ -13,8 +13,43 @@ test('expiry counts whole days across a year end', () => {
 
 test('status and label at the boundaries', () => {
   assert.deepEqual([-1, 0, 3, 4, Infinity].map(status), ['expired', 'soon', 'soon', 'ok', 'ok']);
-  assert.deepEqual([-1, 0, 1, 4, Infinity].map(label),
-    ['expired 1 day ago', 'use today', '1 day left', '4 days left', 'no date']);
+  const dates = ['2026-12-28', today, '2026-12-30', '2027-01-02', ''];
+  assert.deepEqual(dates.map(d => label(food('x', d), today)), ['1 day past date', 'use today', '1 day left', '4 days left', 'no date']);
+  assert.equal(label({ ...food('x', '2027-01-02'), estimated: true }, today), 'about 4 days left');
+  assert.equal(label({ ...food('x', '2027-01-02'), estimated: true, frozen: true }, today), 'frozen, about 4 days left');
+});
+
+test('a date is suggested only for food whose name ends in something the table knows', () => {
+  assert.equal(estimate('Whole milk 1 gallon', today), '2027-01-05');
+  assert.equal(estimate('Chicken breasts, boneless', today), '2026-12-30');
+  assert.equal(estimate('Cherry tomatoes', today), '2027-01-05'); // tomatoes, not cherries
+  assert.equal(estimate('Turkey bacon', today), '2027-01-05'); // bacon, not turkey
+  for (const name of ['Peanut butter', 'Almond milk', 'Chicken broth', 'Blueberry muffins', 'Frozen berries', 'Eggplant', 'Bananas', 'Whole', '']) {
+    assert.equal(estimate(name, today), '', name);
+  }
+});
+
+test('meat past its date is never called fine, other food is not called dangerous', () => {
+  const past = '2026-12-27';
+  assert.ok(isRisky(food('Ground beef')) && isRisky(food('Leftover chili')) && !isRisky(food('Milk')));
+  assert.match(hint(food('Salmon fillets', past), today), /Throw it out\.$/);
+  assert.match(hint({ ...food('Salmon', past), estimated: true }, today), /unless the package shows a later date/);
+  assert.match(hint(food('Bread', past), today), /Look and smell/);
+  assert.match(hint({ ...food('Salmon', past), frozen: true }, today), /stays safe/);
+  assert.equal(hint(food('Salmon', today), today), '');
+  assert.equal(hint({ ...food('Batteries', past), type: 'supply' }, today), '');
+});
+
+test('freezing is offered only in time, and thawed food gets a short date again', () => {
+  assert.ok(canFreeze(food('Chicken', today), today));
+  assert.ok(!canFreeze(food('Chicken', '2026-12-28'), today)); // too late
+  assert.ok(!canFreeze(food('Milk', '2027-01-20'), today)); // no hurry
+  assert.ok(!canFreeze(food('Lettuce', today), today)); // doesn't freeze well
+  assert.ok(!canFreeze({ ...food('Chicken', today), frozen: true }, today));
+  const frozen = { ...food('Chicken', today), ...freeze(food('Chicken'), today) };
+  assert.deepEqual([frozen.frozen, frozen.estimated, daysLeft(frozen, today)], [true, true, 270]);
+  assert.deepEqual(thaw(frozen, today), { frozen: false, estimated: true, expires: '2026-12-30' });
+  assert.equal(thaw(food('Mystery stew'), today).expires, '2026-12-30');
 });
 
 test('ingredients match whole words, ignoring plurals', () => {
@@ -54,8 +89,8 @@ test('receipt items count shelf life from the purchase date', () => {
     { name: 'Dish soap', type: 'supply', qty: 1, days: null },
   ] }, today);
   assert.deepEqual(items, [
-    { name: 'Baby spinach', type: 'food', qty: '2', expires: '2027-01-01' },
-    { name: 'Dish soap', type: 'supply', qty: '1', expires: '' },
+    { name: 'Baby spinach', type: 'food', qty: '2', expires: '2027-01-01', estimated: true },
+    { name: 'Dish soap', type: 'supply', qty: '1', expires: '', estimated: false },
   ]);
   assert.equal(unread, 2);
 });
@@ -73,7 +108,7 @@ test('malformed receipt replies never throw or produce bad items', () => {
   }
   const odd = { items: [{ name: 'x'.repeat(200), type: 'gadget', qty: -3, days: 1e12 }, { name: 'Rice', qty: 'two', days: '9' }] };
   assert.deepEqual(fromReceipt(odd, today).items, [
-    { name: 'x'.repeat(80), type: 'food', qty: '1', expires: '' },
-    { name: 'Rice', type: 'food', qty: '1', expires: '' },
+    { name: 'x'.repeat(80), type: 'food', qty: '1', expires: '', estimated: false },
+    { name: 'Rice', type: 'food', qty: '1', expires: '', estimated: false },
   ]);
 });

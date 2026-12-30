@@ -46,6 +46,7 @@
   .name { flex: 1 1 160px; font-weight: 600; overflow-wrap: anywhere; }
   .muted, .ok { color: var(--muted); }
   .badge { font-size: .85rem; }
+  .hint { flex: 1 1 100%; order: 3; margin: 0; font-size: .85rem; color: var(--muted); }
   .expired, #message { color: var(--expired); font-weight: 600; }
   .soon { color: var(--soon); font-weight: 600; }
   a { color: var(--accent); }
@@ -76,8 +77,9 @@
   <label>Item <input id="item-name" name="name" required maxlength="80" placeholder="e.g. Baby spinach"></label>
   <label>Type <select id="item-type" name="type"><option value="food">Food</option><option value="supply">Supply</option></select></label>
   <label>Quantity <input id="item-qty" name="qty" type="number" min="1" value="1" required></label>
-  <label>Expires (optional) <input id="item-expires" name="expires" type="date" min="2000-01-01"></label>
+  <label>Expires (optional) <input id="item-expires" name="expires" type="date" min="2000-01-01" aria-describedby="item-note"></label>
   <button id="add-button" disabled>Add</button>
+  <p id="item-note" class="hint" role="status"></p>
 </form>
 <button id="undo" type="button" hidden></button>
 
@@ -117,15 +119,19 @@ function row(id) {
   const doc = db.doc(`items/${id}`);
   const name = el('span', { className: 'name' });
   const badge = el('span');
+  const hintLine = el('p', { className: 'hint' });
   // Half-typed dates (year 0002) fail `min`, so only a finished value is saved.
-  const edit = key => ({ target: { value, validity } }) => {
-    if (validity.valid) write(item.name, () => doc.update({ [key]: value }));
+  const edit = change => ({ target: { value, validity } }) => {
+    if (validity.valid) write(item.name, () => doc.update(change(value)));
   };
   const fields = {
-    qty: el('input', { type: 'number', min: 1, required: true, onchange: edit('qty') }),
-    expires: el('input', { type: 'date', min: '2000-01-01', onchange: edit('expires') }),
+    qty: el('input', { type: 'number', min: 1, required: true, onchange: edit(qty => ({ qty })) }),
+    expires: el('input', { type: 'date', min: '2000-01-01', onchange: edit(expires => ({ expires, estimated: false })) }),
   };
-  const used = el('button', { type: 'button', textContent: 'Used up', async onclick() {
+  const cold = el('button', { type: 'button', onclick() {
+    write(item.name, () => doc.update((item.frozen ? thaw : freeze)(item, today())));
+  } });
+  const used = el('button', { type: 'button', async onclick() {
     const gone = item;
     if (await write(gone.name, () => doc.delete())) { removed = gone; render(); }
   } });
@@ -133,13 +139,19 @@ function row(id) {
     item = latest;
     const days = daysLeft(item, today());
     name.textContent = item.name;
-    badge.textContent = label(days);
+    badge.textContent = label(item, today());
     badge.className = `badge ${status(days)}`;
+    hintLine.textContent = hint(item, today());
+    hintLine.hidden = !hintLine.textContent;
+    cold.hidden = !item.frozen && !canFreeze(item, today());
+    cold.textContent = item.frozen ? 'Thawed' : 'Froze it';
+    cold.ariaLabel = item.frozen ? `Took ${item.name} out of the freezer` : `Put ${item.name} in the freezer`;
+    used.textContent = days < 0 ? 'Remove' : 'Used up';
     fields.qty.ariaLabel = `Quantity of ${item.name}`;
     fields.expires.ariaLabel = `Expiry date of ${item.name}`;
-    used.ariaLabel = `Used up ${item.name}`;
+    used.ariaLabel = `${used.textContent} ${item.name}`;
     for (const key in fields) if (fields[key] !== document.activeElement) fields[key].value = item[key];
-  } }, name, badge, fields.qty, fields.expires, used);
+  } }, name, badge, fields.qty, fields.expires, cold, used, hintLine);
 }
 
 function render() {
@@ -164,14 +176,14 @@ function render() {
   const counts = { expired: 0, soon: 0, ok: 0 };
   for (const i of items) counts[status(daysLeft(i, today()))]++;
   $('summary').textContent = items.length
-    ? `${items.length} item${items.length === 1 ? '' : 's'}: ${counts.expired} expired, ${counts.soon} to use within ${SOON_DAYS} days.`
+    ? `${items.length} item${items.length === 1 ? '' : 's'}: ${counts.expired} past date, ${counts.soon} to use within ${SOON_DAYS} days.`
     : 'Nothing here yet. Add the first thing you bought.';
 
   const ideas = suggest(items, today());
   $('cook').replaceChildren(...ideas.map(r => el('li', {},
     el('strong', { textContent: r.name }),
     el('p', { textContent: r.how }),
-    el('p', { className: 'muted', textContent: `Uses: ${r.uses.map(i => `${i.name} (${label(daysLeft(i, today()))})`).join(', ')}` }),
+    el('p', { className: 'muted', textContent: `Uses: ${r.uses.map(i => `${i.name} (${label(i, today())})`).join(', ')}` }),
     ...(r.missing.length ? [el('p', { className: 'soon', textContent: `You still need: ${r.missing.join(', ')}` })] : []))));
 
   const first = usableFood(items, today()).slice(0, 3).map(i => i.name);
@@ -185,12 +197,24 @@ function render() {
   $('undo').textContent = removed ? `Undo: put back ${removed.name}` : '';
 }
 
+// Fills in a typical date for food the table knows, but never over a date the person typed.
+let suggested = '';
+$('item-name').onchange = $('item-type').onchange = () => {
+  const field = $('item-expires');
+  if (field.value && field.value !== suggested) return;
+  suggested = $('item-type').value === 'food' ? estimate($('item-name').value, today()) : '';
+  field.value = suggested;
+  $('item-note').textContent = suggested ? 'This date is a cautious estimate. If the package shows a date, use that.' : '';
+};
+$('add').onreset = () => { suggested = $('item-note').textContent = ''; };
+
 $('add').onsubmit = async event => {
   event.preventDefault();
   const form = event.target;
   const item = Object.fromEntries(new FormData(form));
   item.name = item.name.trim();
   if (!item.name) return;
+  item.estimated = !!item.expires && item.expires === suggested;
   $('add-button').disabled = true;
   // The form is cleared only once the item is saved, so a failed save loses nothing.
   if (await write(item.name, () => db.collection('items').add(item))) form.reset();
@@ -260,7 +284,11 @@ function foundRow(item) {
   const li = el('li', {
     className: 'found',
     onchange: keepDraft,
-    read: () => ({ id: item.id, ...Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value.trim()])) }),
+    read: () => ({
+      id: item.id,
+      ...Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value.trim()])),
+      estimated: !!item.estimated && fields.expires.value === item.expires,
+    }),
   }, fields.name, skip, fields.type, fields.qty, fields.expires);
   return li;
 }
