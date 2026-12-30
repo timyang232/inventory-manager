@@ -36,6 +36,7 @@
   li { margin-bottom: 8px; }
   [hidden] { display: none !important; }
   #review > :not(button) { flex: 1 1 100%; margin: 0; }
+  #review > div { position: sticky; bottom: 0; display: flex; gap: 12px; padding: 12px 0; background: var(--card); } /* a long receipt must not hide the button that saves it */
   .found { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 12px 0; border-width: 1px 0 0; border-radius: 0; }
   .found input:not([type]) { flex: 1 1 calc(100% - 80px); min-width: 0; }
   .found input[type=date] { flex: 1 1 120px; min-width: 0; }
@@ -68,8 +69,7 @@
   <h2>Check your receipt</h2>
   <p id="review-note"></p>
   <ul id="found"></ul>
-  <button id="save-found">Add these items</button>
-  <button id="discard-found" type="button">Discard</button>
+  <div><button id="save-found"></button> <button id="discard-found" type="button">Discard</button></div>
 </form>
 
 <form id="add">
@@ -211,6 +211,40 @@ const SCAN_ERRORS = {
   image_rejected: "Those photos can't be used. Try fewer, as JPEG or PNG under 20 MB each.",
 };
 
+// The scanned list is kept in the store until it is added or discarded, so closing the page loses
+// nothing and a receipt photographed on the phone can be checked on the computer.
+const draft = () => db.doc('drafts/receipt');
+let draftWrites = 0, unreadLines = 0;
+const readFound = () => [...$('found').children].map(li => li.read());
+const asText = list => JSON.stringify(list.map(i => [i.id, i.name, i.type, i.qty, i.expires]));
+
+async function keepDraft() {
+  showReview();
+  draftWrites++;
+  const list = readFound();
+  await write('your scanned receipt', () => (list.length ? draft().set({ items: list, unread: unreadLines }) : draft().delete()));
+  draftWrites--;
+}
+
+function showReview() {
+  const count = $('found').children.length;
+  $('review').hidden = !count;
+  if (!count) $('scan-status').textContent = '';
+  $('save-found').textContent = `Add ${count} item${count === 1 ? '' : 's'}`;
+  $('review-note').textContent = 'These are not in your list yet. Expiry dates are estimates, so check them against the packages.'
+    + (unreadLines ? ` ${unreadLines} line${unreadLines === 1 ? '' : 's'} couldn't be read, so add anything missing by hand.` : '');
+}
+
+function draftChanged(snap) {
+  // This page's own unfinished writes are newer than what the store reports, and a row being edited stays put.
+  if (draftWrites || $('found').contains(document.activeElement)) return;
+  const { items: list = [], unread = 0 } = snap.data() ?? {};
+  if (asText(list) === asText(readFound())) return;
+  unreadLines = unread;
+  $('found').replaceChildren(...list.map(foundRow));
+  showReview();
+}
+
 function foundRow(item) {
   const fields = {
     name: el('input', { value: item.name, required: true, pattern: '.*\\S.*', maxLength: 80, ariaLabel: 'Item name' }),
@@ -221,20 +255,16 @@ function foundRow(item) {
   fields.type.value = item.type;
   const skip = el('button', { type: 'button', textContent: 'Skip', ariaLabel: `Skip ${item.name}`, onclick() {
     li.remove();
-    closeReviewIfDone();
+    keepDraft();
   } });
   const li = el('li', {
     className: 'found',
-    read: () => Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value.trim()])),
+    onchange: keepDraft,
+    read: () => ({ id: item.id, ...Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value.trim()])) }),
   }, fields.name, skip, fields.type, fields.qty, fields.expires);
   return li;
 }
 
-function closeReviewIfDone() {
-  if ($('found').children.length) return;
-  $('review').hidden = true;
-  $('scan-status').textContent = '';
-}
 
 $('scan').onclick = () => $('photo').click();
 
@@ -249,10 +279,9 @@ $('photo').onchange = async ({ target }) => {
   try {
     const { items: found, unread } = fromReceipt(await sample.json(RECEIPT_PROMPT, { images }), today());
     if (found.length) {
-      $('found').append(...found.map(foundRow));
-      $('review-note').textContent = 'Nothing is saved yet. Expiry dates are estimates, so check them against the packages.'
-        + (unread ? ` ${unread} line${unread === 1 ? '' : 's'} couldn't be read, so add anything missing by hand.` : '');
-      $('review').hidden = false;
+      unreadLines = unread;
+      $('found').append(...found.map(item => foundRow({ id: db.collection('items').doc().id, ...item })));
+      keepDraft();
       done = `Found ${found.length} item${found.length === 1 ? '' : 's'}. Check them below.`;
     } else say('No items found in that photo. Try again with the receipt flat, close up and well lit.');
   } catch (e) {
@@ -266,19 +295,24 @@ $('review').onsubmit = async event => {
   event.preventDefault();
   $('save-found').disabled = true;
   // Rows leave as they are saved, so after a failure only the unsaved ones are left to retry.
+  // Each row already has its id, so saving the same receipt twice can't add anything twice.
+  draftWrites++;
   for (const li of [...$('found').children]) {
     if (!li.isConnected) continue; // skipped while saving
-    const item = li.read();
-    if (!await write(item.name, () => db.collection('items').add(item))) break;
+    const { id, ...item } = li.read();
+    if (!await write(item.name, () => db.doc(`items/${id}`).set(item))) break;
     li.remove();
   }
+  const failed = $('message').textContent;
+  await keepDraft();
+  draftWrites--;
+  if (failed) say(failed);
   $('save-found').disabled = false;
-  closeReviewIfDone();
 };
 
 $('discard-found').onclick = () => {
   $('found').replaceChildren();
-  closeReviewIfDone();
+  keepDraft();
 };
 
 // Day counts go stale when the page stays open past midnight.
@@ -306,6 +340,8 @@ async function start() {
     clearTimeout(slow);
     say('Lost the connection to your list. Reload the page.');
   });
+
+  draft().onSnapshot(draftChanged, () => {}); // a lost connection is already reported for the list itself
 
   sample = await window.claude.use('sample');
   const photos = (await sample?.limits().catch(() => null))?.images;

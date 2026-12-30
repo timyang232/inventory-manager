@@ -70,6 +70,7 @@ function helpers() {
     all,
     settle: () => new Promise(done => setTimeout(done, 60)),
     day: n => { const d = new Date(); d.setDate(d.getDate() + n); return d.toLocaleDateString('sv'); },
+    found: () => all('#found input[aria-label="Item name"]').map(i => i.value),
     names: list => all(`#${list} .name`).map(e => e.textContent),
     press: label => {
       const button = all('button').find(b => b.textContent === label || b.ariaLabel === label);
@@ -168,10 +169,11 @@ test.describe('page', { concurrency: 4 }, () => {
       await p.settle();
       const before = { saved: p.saved().length, note: p.text('review-note') };
       p.press('Skip Dish soap');
-      p.press('Add these items');
+      p.press('Add 1 item');
       await p.settle();
-      return { before, saved: p.saved(), open: p.all('#review').length, week: p.day(7) };
+      return { before, saved: p.saved(), open: p.all('#review').length, week: p.day(7), draft: p.saved('drafts/') };
     }, r => {
+      assert.deepEqual(r.draft, []);
       assert.equal(r.before.saved, 0);
       assert.match(r.before.note, /1 line couldn't be read/);
       assert.deepEqual(r.saved.map(i => i.name), ['Milk']);
@@ -187,17 +189,63 @@ test.describe('page', { concurrency: 4 }, () => {
       const { store } = window.fake;
       const set = store.set.bind(store);
       store.set = (key, data) => { set(key, data); if (key.startsWith('items/')) window.fake.failing = true; };
-      p.press('Add these items');
+      p.press('Add 2 items');
       await p.settle();
-      const left = p.all('#found input[aria-label="Item name"]').map(i => i.value);
+      const left = p.found(), message = p.text('message');
       store.set = set;
       window.fake.failing = false;
-      p.press('Add these items');
+      p.press('Add 1 item');
       await p.settle();
-      return { left, saved: p.saved().map(i => i.name).sort() };
+      return { left, message, saved: p.saved().map(i => i.name).sort() };
     }, r => {
       assert.deepEqual(r.left, ['Bread']);
+      assert.match(r.message, /Couldn't save Bread/);
       assert.deepEqual(r.saved, ['Bread', 'Milk']);
+    });
+
+  const scanned = { 'drafts/receipt': { unread: 0, items: [
+    { id: 'x1', name: 'Milk', type: 'food', qty: '1', expires: '2099-01-01' }, { id: 'x2', name: 'Bread', type: 'food', qty: '1', expires: '' }] } };
+
+  ui('a scanned receipt is still there after the page was closed', { docs: scanned }, async p => {
+    const found = p.found();
+    p.fill(p.all('#found input[aria-label="Item name"]')[1], 'Rye bread');
+    await p.settle();
+    const kept = p.saved('drafts/')[0].items.map(i => i.name);
+    p.press('Add 2 items');
+    await p.settle();
+    return { found, kept, saved: p.saved(), draft: p.saved('drafts/') };
+  }, r => {
+    assert.deepEqual(r.found, ['Milk', 'Bread']);
+    assert.deepEqual(r.kept, ['Milk', 'Rye bread']);
+    assert.deepEqual(r.saved, [{ name: 'Milk', type: 'food', qty: '1', expires: '2099-01-01' }, { name: 'Rye bread', type: 'food', qty: '1', expires: '' }]);
+    assert.deepEqual(r.draft, []);
+  });
+
+  ui('a receipt added on one device leaves the review on the other', { docs: scanned }, async p => {
+    const before = p.found().length;
+    window.fake.store.delete('drafts/receipt');
+    window.fake.notify();
+    await p.settle();
+    return [before, p.all('#review').length];
+  }, r => assert.deepEqual(r, [2, 0]));
+
+  ui('discarding a scanned receipt saves nothing', { docs: scanned }, async p => {
+    p.press('Discard');
+    await p.settle();
+    return [p.all('#review').length, window.fake.store.size];
+  }, r => assert.deepEqual(r, [0, 0]));
+
+  ui('the add button stays on screen under a long receipt',
+    { reply: { items: Array.from({ length: 40 }, (_, i) => ({ name: `Item ${i}`, days: 5 })) } },
+    async p => {
+      p.scan();
+      await p.settle();
+      document.getElementById('review').scrollIntoView();
+      const box = document.getElementById('save-found').getBoundingClientRect();
+      return { bottom: box.bottom, height: innerHeight, sideways: document.documentElement.scrollWidth - innerWidth };
+    }, r => {
+      assert.ok(r.bottom <= r.height, `${r.bottom} is below ${r.height}`);
+      assert.ok(r.sideways <= 0);
     });
 
   ui('scanning problems are explained', { reply: { code: 'rate_limited' } }, async p => {
