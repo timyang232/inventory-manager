@@ -1,0 +1,79 @@
+const test = require('node:test');
+const assert = require('node:assert');
+const { daysLeft, status, label, matches, usableFood, suggest, fromReceipt } = require('./logic.js');
+
+const today = '2026-12-29';
+const food = (name, expires = '') => ({ name, expires, type: 'food', qty: 1 });
+
+test('expiry counts whole days across a year end', () => {
+  assert.equal(daysLeft(food('milk', '2027-01-01'), today), 3);
+  assert.equal(daysLeft(food('milk', '2026-12-28'), today), -1);
+  assert.equal(daysLeft(food('salt'), today), Infinity);
+});
+
+test('status and label at the boundaries', () => {
+  assert.deepEqual([-1, 0, 3, 4, Infinity].map(status), ['expired', 'soon', 'soon', 'ok', 'ok']);
+  assert.deepEqual([-1, 0, 1, 4, Infinity].map(label),
+    ['expired 1 day ago', 'use today', '1 day left', '4 days left', 'no date']);
+});
+
+test('ingredients match whole words, ignoring plurals', () => {
+  assert.ok(matches('Large Eggs', 'egg'));
+  assert.ok(matches('Cherry tomatoes', 'tomato'));
+  assert.ok(matches('Frozen berries', 'berry'));
+  assert.ok(!matches('Eggplant', 'egg'));
+  assert.ok(!matches('Hot sauce', 'soy sauce'));
+});
+
+test('expired food and supplies are never cooked with', () => {
+  const items = [food('bread', '2026-12-28'), { ...food('cheese'), type: 'supply' }, food('egg', today)];
+  assert.deepEqual(usableFood(items, today).map(i => i.name), ['egg']);
+});
+
+test('complete recipes come first, then the soonest to expire', () => {
+  const items = [
+    food('bread', '2027-01-20'), food('cheese', '2027-01-20'),
+    food('salmon', '2026-12-30'), food('broccoli'),
+    food('egg', today), food('potatoes', today),
+  ];
+  const result = suggest(items, today);
+  assert.deepEqual(result.slice(0, 2).map(r => r.name), ['Baked salmon and broccoli', 'Grilled cheese']);
+  const hash = result.find(r => r.name === 'Potato hash with eggs');
+  assert.deepEqual(hash.missing, ['onion']);
+  assert.deepEqual(suggest([], today), []);
+});
+
+test('ties and undated food sort by name', () => {
+  const items = [food('salt'), food('flour'), food('milk', today), food('egg', today)];
+  assert.deepEqual(usableFood(items, today).map(i => i.name), ['egg', 'milk', 'flour', 'salt']);
+});
+
+test('receipt items count shelf life from the purchase date', () => {
+  const { items, unread } = fromReceipt({ purchased: '2026-12-27', unread: 2, items: [
+    { name: ' Baby spinach ', type: 'food', qty: 2, days: 5 },
+    { name: 'Dish soap', type: 'supply', qty: 1, days: null },
+  ] }, today);
+  assert.deepEqual(items, [
+    { name: 'Baby spinach', type: 'food', qty: '2', expires: '2027-01-01' },
+    { name: 'Dish soap', type: 'supply', qty: '1', expires: '' },
+  ]);
+  assert.equal(unread, 2);
+});
+
+test('an unreadable, future or long-past purchase date falls back to today', () => {
+  for (const purchased of [null, undefined, 'smudged', '2027-02-01', '2025-12-27']) {
+    const { items } = fromReceipt({ purchased, items: [{ name: 'Milk', days: 7 }] }, today);
+    assert.equal(items[0].expires, '2027-01-05', String(purchased));
+  }
+});
+
+test('malformed receipt replies never throw or produce bad items', () => {
+  for (const reply of [null, [], 'no', {}, { items: 'x' }, { items: [null, {}, { name: '  ' }] }]) {
+    assert.deepEqual(fromReceipt(reply, today), { items: [], unread: 0 });
+  }
+  const odd = { items: [{ name: 'x'.repeat(200), type: 'gadget', qty: -3, days: 1e12 }, { name: 'Rice', qty: 'two', days: '9' }] };
+  assert.deepEqual(fromReceipt(odd, today).items, [
+    { name: 'x'.repeat(80), type: 'food', qty: '1', expires: '' },
+    { name: 'Rice', type: 'food', qty: '1', expires: '' },
+  ]);
+});

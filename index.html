@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Household inventory</title>
+<meta name="claude:search" content="A household inventory tracker for food and supplies. Add items by hand or from a photo of a receipt, with a quantity and expiry date, see what is expired or about to expire, and get meal ideas from the food on hand. A plain list with a short form on top. Also known as a pantry tracker, fridge tracker or food expiry app.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#f6f7f4, #161a17);
+    --card: light-dark(#fff, #212622);
+    --line: light-dark(#d9ddd5, #3a423c);
+    --muted: light-dark(#59625a, #a5b0a7);
+    --accent: light-dark(#2c6b45, #8fd3a8);
+    --expired: light-dark(#b3261e, #ffb4ab);
+    --soon: light-dark(#8a5300, #ffc069);
+  }
+  :root[data-theme=light] { color-scheme: light; }
+  :root[data-theme=dark] { color-scheme: dark; }
+  body { margin: 0 auto; max-width: 720px; padding: 24px 16px 96px; background: var(--bg); color: light-dark(#1b1f1c, #f1f4f1); font: 16px/1.5 system-ui, sans-serif; }
+  h1 { margin: 0; font-size: 1.6rem; }
+  h2 { margin: 32px 0 8px; font-size: 1.1rem; }
+  p { margin: 4px 0; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  form, li { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+  form { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin-top: 16px; }
+  label { display: grid; gap: 2px; font-size: .85rem; color: var(--muted); }
+  label:first-child { flex: 1 1 200px; }
+  input, select, button { font: inherit; font-size: 16px; min-height: 44px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; box-sizing: border-box; }
+  input[type=number] { width: 72px; }
+  button { cursor: pointer; }
+  form button:not([type=button]) { background: var(--accent); color: var(--card); border-color: var(--accent); padding-inline: 20px; }
+  button:disabled { opacity: .5; cursor: default; }
+  #undo { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); padding-inline: 20px; box-shadow: 0 2px 12px #0006; }
+  li { margin-bottom: 8px; }
+  [hidden] { display: none !important; }
+  #review > :not(button) { flex: 1 1 100%; margin: 0; }
+  .found { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 12px 0; border-width: 1px 0 0; border-radius: 0; }
+  .found input:not([type]) { flex: 1 1 calc(100% - 80px); min-width: 0; }
+  .found input[type=date] { flex: 1 1 120px; min-width: 0; }
+  .found input[type=number] { width: 60px; }
+  .item { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .item input:invalid { border-color: var(--expired); }
+  .name { flex: 1 1 160px; font-weight: 600; overflow-wrap: anywhere; }
+  .muted, .ok { color: var(--muted); }
+  .badge { font-size: .85rem; }
+  .expired, #message { color: var(--expired); font-weight: 600; }
+  .soon { color: var(--soon); font-weight: 600; }
+  a { color: var(--accent); }
+  @media (max-width: 600px) { /* name and status on one line, controls on the next */
+    .item::after { content: ''; flex-basis: 100%; margin-top: -8px; order: 1; }
+    .item input, .item button { order: 2; }
+    .item input[type=number] { width: 60px; }
+    .item input[type=date] { flex: 1 1 120px; min-width: 0; }
+    .name { flex-basis: 0; }
+  }
+</style>
+</head>
+<body>
+<h1>Household inventory</h1>
+<p id="summary" role="status">Loading your list…</p>
+<p id="message" role="alert"></p>
+
+<p><button id="scan" type="button" hidden>Scan a receipt</button> <span id="scan-status" class="muted" role="status"></span></p>
+<input id="photo" type="file" multiple hidden>
+<form id="review" hidden>
+  <h2>Check your receipt</h2>
+  <p id="review-note"></p>
+  <ul id="found"></ul>
+  <button id="save-found">Add these items</button>
+  <button id="discard-found" type="button">Discard</button>
+</form>
+
+<form id="add">
+  <label>Item <input id="item-name" name="name" required maxlength="80" placeholder="e.g. Baby spinach"></label>
+  <label>Type <select id="item-type" name="type"><option value="food">Food</option><option value="supply">Supply</option></select></label>
+  <label>Quantity <input id="item-qty" name="qty" type="number" min="1" value="1" required></label>
+  <label>Expires (optional) <input id="item-expires" name="expires" type="date" min="2000-01-01"></label>
+  <button id="add-button" disabled>Add</button>
+</form>
+<button id="undo" type="button" hidden></button>
+
+<h2>What to cook today</h2>
+<ul id="cook"></ul>
+<p id="search"></p>
+
+<h2>Food</h2>
+<ul id="food"></ul>
+
+<h2>Supplies</h2>
+<ul id="supply"></ul>
+
+<script src="logic.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const say = text => { $('message').textContent = text; };
+const today = () => new Date().toLocaleDateString('sv'); // Swedish format is YYYY-MM-DD, in local time
+const el = (tag, props, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+};
+
+let db, sample, removed, loaded = false;
+let items = [];
+const rows = new Map(); // item id -> its row, reused so a sync never resets a field in use
+
+// One write at a time, as the store asks. Resolves to whether it was saved.
+let queue = Promise.resolve();
+const write = (name, run) => queue = queue.then(run).then(
+  () => { say(''); return true; },
+  () => { say(`Couldn't save ${name}. Check your connection and try again.`); return false; });
+
+function row(id) {
+  let item;
+  const doc = db.doc(`items/${id}`);
+  const name = el('span', { className: 'name' });
+  const badge = el('span');
+  // Half-typed dates (year 0002) fail `min`, so only a finished value is saved.
+  const edit = key => ({ target: { value, validity } }) => {
+    if (validity.valid) write(item.name, () => doc.update({ [key]: value }));
+  };
+  const fields = {
+    qty: el('input', { type: 'number', min: 1, required: true, onchange: edit('qty') }),
+    expires: el('input', { type: 'date', min: '2000-01-01', onchange: edit('expires') }),
+  };
+  const used = el('button', { type: 'button', textContent: 'Used up', async onclick() {
+    const gone = item;
+    if (await write(gone.name, () => doc.delete())) { removed = gone; render(); }
+  } });
+  return el('li', { className: 'item', update(latest) {
+    item = latest;
+    const days = daysLeft(item, today());
+    name.textContent = item.name;
+    badge.textContent = label(days);
+    badge.className = `badge ${status(days)}`;
+    fields.qty.ariaLabel = `Quantity of ${item.name}`;
+    fields.expires.ariaLabel = `Expiry date of ${item.name}`;
+    used.ariaLabel = `Used up ${item.name}`;
+    for (const key in fields) if (fields[key] !== document.activeElement) fields[key].value = item[key];
+  } }, name, badge, fields.qty, fields.expires, used);
+}
+
+function render() {
+  for (const type of ['food', 'supply']) {
+    const box = $(type);
+    const nodes = items.filter(i => i.type === type).sort(byExpiry(today())).map(item => {
+      if (!rows.has(item.id)) rows.set(item.id, row(item.id));
+      rows.get(item.id).update(item);
+      return rows.get(item.id);
+    });
+    if (!nodes.length) nodes.push(el('li', { className: 'muted', textContent: 'None yet.' }));
+    if (nodes.length === box.children.length && nodes.every((n, i) => n === box.children[i])) continue;
+    // Moving a row drops its focus, so the row in use stays put and the others are placed around it.
+    const inUse = document.activeElement.closest(`#${type} .item`);
+    const at = nodes.indexOf(inUse);
+    if (at < 0) { box.replaceChildren(...nodes); continue; }
+    for (const li of [...box.children]) if (li !== inUse) li.remove();
+    inUse.before(...nodes.slice(0, at));
+    inUse.after(...nodes.slice(at + 1));
+  }
+
+  const counts = { expired: 0, soon: 0, ok: 0 };
+  for (const i of items) counts[status(daysLeft(i, today()))]++;
+  $('summary').textContent = items.length
+    ? `${items.length} item${items.length === 1 ? '' : 's'}: ${counts.expired} expired, ${counts.soon} to use within ${SOON_DAYS} days.`
+    : 'Nothing here yet. Add the first thing you bought.';
+
+  const ideas = suggest(items, today());
+  $('cook').replaceChildren(...ideas.map(r => el('li', {},
+    el('strong', { textContent: r.name }),
+    el('p', { textContent: r.how }),
+    el('p', { className: 'muted', textContent: `Uses: ${r.uses.map(i => `${i.name} (${label(daysLeft(i, today()))})`).join(', ')}` }),
+    ...(r.missing.length ? [el('p', { className: 'soon', textContent: `You still need: ${r.missing.join(', ')}` })] : []))));
+
+  const first = usableFood(items, today()).slice(0, 3).map(i => i.name);
+  $('search').replaceChildren(...(first.length
+    ? [ideas.length ? '' : 'No built-in recipe fits what you have. ',
+       el('a', { href: `https://www.google.com/search?q=${encodeURIComponent(`recipes with ${first.join(', ')}`)}`,
+                 target: '_blank', rel: 'noreferrer', textContent: `Search the web for recipes with ${first.join(', ')}` })]
+    : ['Add some food to get ideas.']));
+
+  $('undo').hidden = !removed;
+  $('undo').textContent = removed ? `Undo: put back ${removed.name}` : '';
+}
+
+$('add').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.target;
+  const item = Object.fromEntries(new FormData(form));
+  item.name = item.name.trim();
+  if (!item.name) return;
+  $('add-button').disabled = true;
+  // The form is cleared only once the item is saved, so a failed save loses nothing.
+  if (await write(item.name, () => db.collection('items').add(item))) form.reset();
+  $('add-button').disabled = false;
+  form.elements.name.focus();
+};
+
+$('undo').onclick = async () => {
+  const { id, ...item } = removed;
+  if (await write(item.name, () => db.doc(`items/${id}`).set(item))) { removed = undefined; render(); }
+};
+
+const SCAN_ERRORS = {
+  not_granted: 'Scanning needs your permission to use Claude. Reload the page to be asked again.',
+  sampling_disabled: "Claude isn't available on this account, so receipts can't be scanned.",
+  session_expired: 'Sign in to Claude again, then retry.',
+  rate_limited: 'Claude is busy, or you have reached your usage limit. Try again later.',
+  image_rejected: "Those photos can't be used. Try fewer, as JPEG or PNG under 20 MB each.",
+};
+
+function foundRow(item) {
+  const fields = {
+    name: el('input', { value: item.name, required: true, pattern: '.*\\S.*', maxLength: 80, ariaLabel: 'Item name' }),
+    type: el('select', { ariaLabel: `Type of ${item.name}` }, new Option('Food', 'food'), new Option('Supply', 'supply')),
+    qty: el('input', { type: 'number', min: 1, required: true, value: item.qty, ariaLabel: `Quantity of ${item.name}` }),
+    expires: el('input', { type: 'date', min: '2000-01-01', value: item.expires, ariaLabel: `Expiry date of ${item.name}` }),
+  };
+  fields.type.value = item.type;
+  const skip = el('button', { type: 'button', textContent: 'Skip', ariaLabel: `Skip ${item.name}`, onclick() {
+    li.remove();
+    closeReviewIfDone();
+  } });
+  const li = el('li', {
+    className: 'found',
+    read: () => Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value.trim()])),
+  }, fields.name, skip, fields.type, fields.qty, fields.expires);
+  return li;
+}
+
+function closeReviewIfDone() {
+  if ($('found').children.length) return;
+  $('review').hidden = true;
+  $('scan-status').textContent = '';
+}
+
+$('scan').onclick = () => $('photo').click();
+
+$('photo').onchange = async ({ target }) => {
+  const images = [...target.files];
+  target.value = ''; // lets the same photo be picked again
+  if (!images.length) return;
+  say('');
+  $('scan').disabled = true;
+  $('scan-status').textContent = 'Reading your receipt. This can take a minute…';
+  let done = '';
+  try {
+    const { items: found, unread } = fromReceipt(await sample.json(RECEIPT_PROMPT, { images }), today());
+    if (found.length) {
+      $('found').append(...found.map(foundRow));
+      $('review-note').textContent = 'Nothing is saved yet. Expiry dates are estimates, so check them against the packages.'
+        + (unread ? ` ${unread} line${unread === 1 ? '' : 's'} couldn't be read, so add anything missing by hand.` : '');
+      $('review').hidden = false;
+      done = `Found ${found.length} item${found.length === 1 ? '' : 's'}. Check them below.`;
+    } else say('No items found in that photo. Try again with the receipt flat, close up and well lit.');
+  } catch (e) {
+    say(SCAN_ERRORS[e.code] ?? "Couldn't read that receipt. Try again.");
+  }
+  $('scan-status').textContent = done;
+  $('scan').disabled = false;
+};
+
+$('review').onsubmit = async event => {
+  event.preventDefault();
+  $('save-found').disabled = true;
+  // Rows leave as they are saved, so after a failure only the unsaved ones are left to retry.
+  for (const li of [...$('found').children]) {
+    if (!li.isConnected) continue; // skipped while saving
+    const item = li.read();
+    if (!await write(item.name, () => db.collection('items').add(item))) break;
+    li.remove();
+  }
+  $('save-found').disabled = false;
+  closeReviewIfDone();
+};
+
+$('discard-found').onclick = () => {
+  $('found').replaceChildren();
+  closeReviewIfDone();
+};
+
+// Day counts go stale when the page stays open past midnight.
+document.addEventListener('visibilitychange', () => { if (!document.hidden && loaded) render(); });
+
+async function start() {
+  const slow = setTimeout(() => say("Can't reach your list yet. Check your connection."), 10000);
+  db = await window.claude?.use('db');
+  if (!db) {
+    clearTimeout(slow);
+    $('summary').textContent = '';
+    return say("Can't open your list here. Open this page from claude.ai while signed in.");
+  }
+  $('add-button').disabled = false;
+  db.collection('items').onSnapshot(snap => {
+    items = snap.docs.map(d => ({ ...d.data(), id: d.id }));
+    if (!loaded && !snap.metadata.fromCache) {
+      loaded = true;
+      clearTimeout(slow);
+      say('');
+    }
+    // An empty cached copy does not mean the list is empty, so keep saying "Loading" until the store answers.
+    if (loaded || items.length) render();
+  }, () => {
+    clearTimeout(slow);
+    say('Lost the connection to your list. Reload the page.');
+  });
+
+  sample = await window.claude.use('sample');
+  const photos = (await sample?.limits().catch(() => null))?.images;
+  if (!photos) return; // this view can't send photos, so the button stays hidden
+  $('photo').accept = photos.mediaTypes.join(',');
+  $('scan').hidden = false;
+}
+start();
+</script>
+<script type="module">const h=self.claude?.hot,$=i=>document.getElementById(i),v=e=>/checkbox|radio/.test(e.type)?e.checked:e.value,was={},t={},L=new Promise(r=>addEventListener('DOMContentLoaded',r)).then(()=>document.querySelectorAll('input,textarea,select').forEach(e=>{if(/^[cr]|-o/.test(e.type)||!/[^a-z](file|select-m.*|pass(wd|words?|code|phrase|port)?|pwd|[a-z]*(secret|token)|(api|private)[\W_]*keys?|cc(n.*)?|(credit|debit)?card(n.*)?|cv[vc]|security[\W_]*(code|num.*)|ssn|iban|pin(code)?|t?otp|(account|routing)[\W_]*n(um(ber)?|o)|one-time)[^a-z]/i.test(['',e.type,e.id,e.name,e.autocomplete,e.ariaLabel,e.placeholder,e.labels?.[0]?.textContent,''].join().replace(/[A-Z]+/g,c=>' '+c)))was[e.id]=v(e)}));let n=0;for(const x of['keydown','pointerdown'])addEventListener(x,e=>e.isTrusted&&(n=0),true);addEventListener('input',e=>{t[e.target.id]=1;h?.snapshot(()=>({_:Object.keys(t).filter(i=>i in was&&$(i)).map(i=>[i,was[i],v($(i))]),n:n+1}))},true);h?.ready(async d=>{await L;if((n=d.n|0)<9)d._?.forEach(([i,a,b])=>{const e=$(i),c=e&&v(e);if(e&&was[i]===a&&c!==b)if(b===!!b)e.click();else if(e.value=b,e.value!==b)e.value=c;else for(const x of['input','change'])e.dispatchEvent(new Event(x,{bubbles:true}))})})</script>
+</body>
+</html>
