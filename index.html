@@ -58,6 +58,9 @@
   .buy input:checked + span { color: var(--muted); text-decoration: line-through; }
   #shop-form { margin: 0 0 8px; }
   #shop li { padding: 0; }
+  #cook li > button { margin: 8px 8px 0 0; }
+  .finish { flex-direction: column; align-items: stretch; gap: 4px; margin-top: 8px; }
+  .finish .buy input { margin-left: 0; }
   .actions { display: flex; flex-wrap: wrap; gap: 8px; }
   .muted, .ok { color: var(--muted); }
   .badge { font-size: .85rem; }
@@ -94,6 +97,7 @@
 <div id="bar" role="status" hidden><span id="gone"></span> <button id="undo" type="button">Undo</button> <button id="again" type="button">Buy again</button></div>
 
 <h2>What to cook today</h2>
+<p><button id="ideas" type="button" hidden>Ask Claude for meal ideas</button> <span id="ideas-status" class="muted" role="status"></span></p>
 <ul id="cook"></ul>
 <p id="search"></p>
 
@@ -122,8 +126,10 @@ const el = (tag, props, ...children) => {
   return node;
 };
 
-let db, sample, removed, loaded = false;
-let items = [], shopping = [];
+let db, sample, loaded = false;
+let items = [], shopping = [], removed = []; // removed: what Undo would put back
+let meals = {}; // Claude's ideas and the day they were made for
+let cooked; // name of the meal whose finished ingredients are being ticked
 const rows = new Map(); // item id -> its row, reused so a sync never resets a field in use
 
 // One write at a time, as the store asks. Resolves to whether it was saved.
@@ -157,7 +163,7 @@ function row(id) {
   } });
   const used = el('button', { type: 'button', async onclick() {
     const gone = item;
-    if (await write(gone.name, () => doc.delete())) { removed = gone; render(); }
+    if (await write(gone.name, () => doc.delete())) { removed = [gone]; render(); }
   } });
   return el('li', { className: 'item', update(latest) {
     item = latest;
@@ -234,21 +240,48 @@ function render() {
     : 'Nothing here yet. Add the first thing you bought.';
 
   renderCook();
-  $('bar').hidden = !removed;
-  $('gone').textContent = removed ? `${removed.name} removed.` : '';
+  $('bar').hidden = !removed.length;
+  $('gone').textContent = `${removed.length === 1 ? removed[0].name : `${removed.length} items`} removed.`;
+}
+
+// Asks which ingredients are finished, so a cooked meal clears them in one go.
+function finishForm(meal) {
+  const boxes = meal.uses.map(item => ({ item, box: el('input', { type: 'checkbox', checked: item.qty === '1' && !!item.expires }) }));
+  const close = () => { cooked = undefined; render(); };
+  return el('form', { className: 'finish', async onsubmit(event) {
+    event.preventDefault();
+    const gone = [];
+    for (const { item, box } of boxes) {
+      if (!box.checked) continue;
+      if (!await write(item.name, () => db.doc(`items/${item.id}`).delete())) break;
+      gone.push(item);
+    }
+    if (gone.length) removed = gone;
+    close();
+  } }, el('p', { textContent: 'Tick what is finished:' }),
+  ...boxes.map(({ item, box }) => el('label', { className: 'buy' }, box, el('span', { textContent: item.name }))),
+  el('div', { className: 'actions' }, el('button', { textContent: 'Remove ticked' }), el('button', { type: 'button', textContent: 'Cancel', onclick: close })));
 }
 
 function renderCook() {
-  const ideas = suggest(items, today());
+  if (cooked && $('cook').querySelector('.finish')) return; // don't reset ticks while they are being made
+  const mine = meals.date === today() ? fromMeals(meals).map(m => atHand(m, items, today())).filter(m => m.uses.length) : [];
+  const ideas = mine.length ? mine : suggest(items, today());
   $('cook').replaceChildren(...ideas.map(r => el('li', {},
-    el('strong', { textContent: r.name }),
+    el('strong', { textContent: r.name }), r.minutes ? el('span', { className: 'muted', textContent: ` · ${r.minutes} minutes` }) : '',
     el('p', { textContent: r.how }),
     el('p', { className: 'muted', textContent: `Uses: ${r.uses.map(i => `${i.name} (${label(i, today())})`).join(', ')}` }),
     ...(r.missing.length ? [el('p', { className: 'soon', textContent: `You still need: ${r.missing.join(', ')}` })] : []),
     ...(r.missing.some(name => !onList(name)) ? [el('button', { type: 'button', textContent: 'Put on shopping list',
       ariaLabel: `Put ${r.missing.join(', ')} on shopping list`, async onclick() {
         for (const name of r.missing) if (!await wantAgain(name, 'food')) return;
-      } })] : []))));
+      } })] : []),
+    cooked === r.name ? finishForm(r) : el('button', { type: 'button', textContent: 'Cooked it', ariaLabel: `Cooked ${r.name}`, onclick() {
+      $('cook').replaceChildren();
+      cooked = r.name;
+      renderCook();
+      $('cook').querySelector('.finish input').focus();
+    } }))));
 
   const first = usableFood(items, today()).slice(0, 3).map(i => i.name);
   $('search').replaceChildren(...(first.length
@@ -286,14 +319,13 @@ $('add').onsubmit = async event => {
   form.elements.name.focus();
 };
 
-$('undo').onclick = async () => {
-  const { id, ...item } = removed;
-  if (await write(item.name, () => db.doc(`items/${id}`).set(item))) { removed = undefined; render(); }
+// Works through the removed items; after a failure the rest stay, so the button can be pressed again.
+const eachRemoved = save => async () => {
+  while (removed.length && await save(removed[0])) removed = removed.slice(1);
+  render();
 };
-
-$('again').onclick = async () => {
-  if (await wantAgain(removed.name, removed.type)) { removed = undefined; render(); }
-};
+$('undo').onclick = eachRemoved(({ id, ...item }) => write(item.name, () => db.doc(`items/${id}`).set(item)));
+$('again').onclick = eachRemoved(({ name, type }) => wantAgain(name, type));
 
 $('shop-form').onsubmit = async event => {
   event.preventDefault();
@@ -314,9 +346,31 @@ $('clear-ticked').onclick = async () => {
   for (const s of shopping.filter(s => s.got)) if (!await write(s.name, () => db.doc(`shopping/${s.id}`).delete())) return;
 };
 
-const SCAN_ERRORS = {
-  not_granted: 'Scanning needs your permission to use Claude. Reload the page to be asked again.',
-  sampling_disabled: "Claude isn't available on this account, so receipts can't be scanned.",
+$('ideas').onclick = async () => {
+  if (!usableFood(items, today()).length) return say('Add some food first, so Claude knows what you have.');
+  say('');
+  $('ideas').disabled = true;
+  $('ideas-status').textContent = 'Thinking about what you have…';
+  try {
+    const found = await sample.json(mealsPrompt(items, today()));
+    if (fromMeals(found).length) {
+      meals = { date: today(), meals: found.meals };
+      cooked = undefined;
+      $('cook').replaceChildren();
+      renderCook();
+      // Kept for the day, so the other device shows them too and asking again isn't needed.
+      await write('the meal ideas', () => db.doc('drafts/meals').set(meals));
+    } else say("Claude's answer had no usable meals. Try again.");
+  } catch (e) {
+    say(CLAUDE_ERRORS[e.code] ?? "Couldn't get meal ideas. Try again.");
+  }
+  $('ideas-status').textContent = '';
+  $('ideas').disabled = false;
+};
+
+const CLAUDE_ERRORS = {
+  not_granted: 'This needs your permission to use Claude. Reload the page to be asked again.',
+  sampling_disabled: "Claude isn't available on this account.",
   session_expired: 'Sign in to Claude again, then retry.',
   rate_limited: 'Claude is busy, or you have reached your usage limit. Try again later.',
   image_rejected: "Those photos can't be used. Try fewer, as JPEG or PNG under 20 MB each.",
@@ -400,7 +454,7 @@ $('photo').onchange = async ({ target }) => {
       done = `Found ${found.length} item${found.length === 1 ? '' : 's'}. Check them below.`;
     } else say('No items found in that photo. Try again with the receipt flat, close up and well lit.');
   } catch (e) {
-    say(SCAN_ERRORS[e.code] ?? "Couldn't read that receipt. Try again.");
+    say(CLAUDE_ERRORS[e.code] ?? "Couldn't read that receipt. Try again.");
   }
   $('scan-status').textContent = done;
   $('scan').disabled = false;
@@ -465,7 +519,13 @@ async function start() {
     if (loaded) renderCook();
   }, () => {});
 
+  db.doc('drafts/meals').onSnapshot(snap => {
+    meals = snap.data() ?? {};
+    if (loaded) renderCook();
+  }, () => {});
+
   sample = await window.claude.use('sample');
+  $('ideas').hidden = !sample;
   const photos = (await sample?.limits().catch(() => null))?.images;
   if (!photos) return; // this view can't send photos, so the button stays hidden
   $('photo').accept = photos.mediaTypes.join(',');

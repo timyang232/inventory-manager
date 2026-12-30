@@ -297,8 +297,55 @@ test.describe('page', { concurrency: 4 }, () => {
   ui('a missing ingredient goes on the shopping list from the recipe', { docs: { 'items/a': { name: 'Eggs', type: 'food', qty: '6', expires: '' }, 'items/b': { name: 'Spinach', type: 'food', qty: '1', expires: '' } } }, async p => {
     p.press('Put cheese on shopping list');
     await p.settle();
-    return [p.saved('shopping/').map(s => s.name), p.all('#cook button').length, p.text('cook').includes('You still need: cheese')];
+    return [p.saved('shopping/').map(s => s.name), p.all('#cook button').filter(b => b.textContent === 'Put on shopping list').length, p.text('cook').includes('You still need: cheese')];
   }, r => assert.deepEqual(r, [['cheese'], 0, true]));
+
+  const kitchen = { 'items/a': { name: 'Eggs', type: 'food', qty: '6', expires: '2099-01-01' }, 'items/b': { name: 'Spinach', type: 'food', qty: '1', expires: '2099-01-01' }, 'items/c': { name: 'Feta', type: 'food', qty: '1', expires: '2099-01-01' } };
+  const omelette = { meals: [{ name: 'Feta omelette', minutes: 15, uses: ['Eggs', 'Spinach', 'Feta'], missing: ['dill'], how: 'Whisk and fry until set.' }] };
+
+  ui('Claude\'s meal ideas replace the built-in ones and clear what a meal finished', { docs: kitchen, reply: omelette }, async p => {
+    const before = p.text('cook').includes('Feta omelette');
+    p.press('Ask Claude for meal ideas');
+    await p.settle();
+    const cards = p.all('#cook strong').map(e => e.textContent);
+    const kept = p.saved('drafts/').length;
+    p.press('Cooked Feta omelette');
+    const ticks = p.all('.finish input').map(i => i.checked);
+    p.all('.finish input')[2].click();
+    window.fake.notify(); // a sync must not reset the ticks
+    await p.settle();
+    p.press('Remove ticked');
+    await p.settle();
+    const left = p.names('food'), bar = p.text('gone');
+    p.press('Undo');
+    await p.settle();
+    return { before, cards, kept, ticks, left, bar, back: p.names('food') };
+  }, r => {
+    assert.equal(r.before, false);
+    assert.deepEqual([r.cards, r.kept], [['Feta omelette'], 1]);
+    assert.deepEqual(r.ticks, [false, true, true]); // one of six eggs doesn't finish the eggs
+    assert.deepEqual([r.left, r.bar, r.back], [['Eggs', 'Feta'], 'Spinach removed.', ['Eggs', 'Feta', 'Spinach']]);
+  });
+
+  ui('several finished ingredients can be put back or bought again together', { docs: { ...kitchen, 'drafts/meals': { date: new Date().toLocaleDateString('sv'), ...omelette } } }, async p => {
+    const cook = async () => {
+      p.press('Cooked Feta omelette');
+      p.press('Remove ticked');
+      await p.settle();
+    };
+    await cook();
+    const bar = p.text('gone');
+    p.press('Undo');
+    await p.settle();
+    const back = p.saved().length;
+    await cook();
+    p.press('Buy again');
+    await p.settle();
+    return { bar, back, items: p.saved().map(i => i.name), shopping: p.saved('shopping/').map(s => s.name) };
+  }, r => assert.deepEqual(r, { bar: '2 items removed.', back: 3, items: ['Eggs'], shopping: ['Spinach', 'Feta'] }));
+
+  ui('yesterday\'s ideas are not shown today', { docs: { ...kitchen, 'drafts/meals': { date: '2020-01-01', ...omelette } } },
+    async p => p.all('#cook strong').map(e => e.textContent), cards => assert.ok(cards.length && !cards.includes('Feta omelette')));
 
   const scanned = { 'drafts/receipt': { unread: 0, items: [
     { id: 'x1', name: 'Milk', type: 'food', qty: '1', expires: '2099-01-01' }, { id: 'x2', name: 'Bread', type: 'food', qty: '1', expires: '' }] } };

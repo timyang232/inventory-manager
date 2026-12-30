@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { daysLeft, status, label, matches, usableFood, suggest, fromReceipt, estimate, isRisky, canFreeze, freeze, thaw, hint, guessType } = require('./logic.js');
+const { daysLeft, status, label, matches, usableFood, suggest, fromReceipt, estimate, isRisky, canFreeze, freeze, thaw, hint, guessType, atHand, mealsPrompt, fromMeals } = require('./logic.js');
 
 const today = '2026-12-29';
 const food = (name, expires = '') => ({ name, expires, type: 'food', qty: 1 });
@@ -108,6 +108,24 @@ test('an unreadable, future or long-past purchase date falls back to today', () 
     const { items } = fromReceipt({ purchased, items: [{ name: 'Milk', days: 7 }] }, today);
     assert.equal(items[0].expires, '2027-01-05', String(purchased));
   }
+});
+
+test('Claude is told only about food that can still be eaten', () => {
+  const prompt = mealsPrompt([food('Milk', '2027-01-01'), food('Old ham', '2026-12-01'), { ...food('Bleach'), type: 'supply' }, food('Rice')], today);
+  assert.match(prompt, /"Milk","qty":1,"daysLeft":3/);
+  assert.match(prompt, /"Rice","qty":1,"daysLeft":null/);
+  assert.doesNotMatch(prompt, /Old ham|Bleach/);
+});
+
+test('meal ideas follow what is really in the house', () => {
+  const [meal, ...rest] = fromMeals({ meals: [
+    { name: 'Omelette', minutes: 15, uses: ['Large eggs', 'Eggs'], missing: ['cheese'], how: 'Fry.' },
+    { name: 'No steps', uses: ['Eggs'] }, null, { name: 'Nothing used', how: 'x', uses: 'Eggs' }] });
+  assert.deepEqual(rest, []);
+  assert.deepEqual(meal.needs, ['Large eggs', 'Eggs', 'cheese']);
+  const now = atHand(meal, [food('Large eggs', today), food('Eggs'), food('cheese', '2026-12-01')], today);
+  assert.deepEqual([now.uses.map(i => i.name), now.missing], [['Large eggs', 'Eggs'], ['cheese']]);
+  for (const reply of [null, [], {}, { meals: 'x' }, { meals: [{}] }]) assert.deepEqual(fromMeals(reply), []);
 });
 
 test('malformed receipt replies never throw or produce bad items', () => {
