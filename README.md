@@ -6,10 +6,10 @@ Keeps track of the food and supplies at home, so things get used before they go 
 
 - **Scan a receipt.** Claude reads a photo and lists what you bought with an estimated date for each item. You check the list before anything is added.
 - **See what goes bad first.** Food past its date comes with advice on what is still fine and what to throw out.
-- **Freeze it in time.** Food that is about to go bad and freezes well gets a "Froze it" button, which sets a new date.
+- **Freeze it in time.** Food that is about to go bad and freezes well gets a "Froze it" button, which sets a new date. Meat and fish on a receipt can be ticked as frozen right away.
 - **Decide what to cook.** Built-in recipes and Claude's ideas use what you have, oldest first. "Cooked it" clears the ingredients you finished.
 - **Shop once.** Used-up items and missing ingredients go on a shopping list, and come off when you buy them.
-- **Dates that learn.** Correct a date and the app uses yours the next time.
+- **Dates that learn.** Correct a date and the app uses yours the next time. Meat, fish and dishes it doesn't know keep their cautious dates.
 
 ## Running it
 

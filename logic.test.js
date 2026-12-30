@@ -24,6 +24,8 @@ test('a date is suggested only for food whose name ends in something the table k
   assert.equal(estimate('Chicken breasts, boneless', today), '2026-12-30');
   assert.equal(estimate('Cherry tomatoes', today), '2027-01-05'); // tomatoes, not cherries
   assert.equal(estimate('Turkey bacon', today), '2027-01-05'); // bacon, not turkey
+  assert.equal(estimate('Rotisserie chicken', today), '2027-01-01'); // cooked, not raw
+  assert.equal(estimate('Eggs 12 count', today), '2027-01-19');
   for (const name of ['Peanut butter', 'Almond milk', 'Chicken broth', 'Blueberry muffins', 'Frozen berries', 'Eggplant', 'Bananas', 'Whole', '']) {
     assert.equal(estimate(name, today), '', name);
   }
@@ -38,6 +40,10 @@ test('meat past its date is never called fine, other food is not called dangerou
   for (const name of ['Ham', 'Smoked salmon', 'Chicken salad', 'Meatballs']) assert.match(hint(food(name, past), today), /^If it has meat, fish/, name);
   assert.match(hint(food('Chicken thighs family pack', past), today), /Throw it out\.$/);
   assert.match(hint(food('Frozen shrimp', past), today), /stays safe/);
+  for (const name of ['Leftover frozen pizza', 'Cooked frozen shrimp']) assert.match(hint(food(name, past), today), /Throw it out\.$/, name);
+  for (const name of ['Thawed frozen chicken', 'Chicken and potatoes', 'Beef and broccoli', 'Shrimp with peppers', 'Ham and cheese']) {
+    assert.match(hint(food(name, past), today), /^If it has meat, fish/, name);
+  }
   assert.match(hint({ ...food('Salmon', past), frozen: true }, today), /stays safe/);
   assert.equal(hint(food('Salmon', today), today), '');
   assert.equal(hint({ ...food('Batteries', past), type: 'supply' }, today), '');
@@ -127,7 +133,9 @@ test('a corrected date is remembered, but never for risky food', () => {
   const { items } = fromReceipt({ purchased: '2026-12-28', items: [{ name: 'Greek yogurt', days: 7 }] }, today, learned);
   assert.equal(items[0].expires, '2027-01-11');
   for (const [item, suggested] of [[food('Chicken breast', '2027-01-12'), ''], [food('Milk', '2027-01-05'), '2027-01-05'], [food('Milk'), '2027-01-05'],
-    [food('Milk', '2026-12-01'), ''], [food('Milk', '2062-01-01'), ''], [{ ...food('Tape', '2027-01-12'), type: 'supply' }, '']]) {
+    [food('Milk', '2026-12-01'), ''], [food('Milk', '2062-01-01'), ''], [{ ...food('Tape', '2027-01-12'), type: 'supply' }, ''],
+    ...['Ham', 'Beef brisket', 'Ground veal', 'Sushi', 'Chicken and potatoes'].map(name => [food(name, '2027-01-12'), '2026-12-31']),
+    [{ ...food('Bread', '2027-03-28'), frozen: true }, '']]) {
     assert.equal(lesson(item, suggested, today), undefined, `${item.name} ${item.expires}`);
   }
 });

@@ -57,6 +57,7 @@
   .edit input[type=date] { width: 100%; min-width: 0; }
   .buy { display: flex; gap: 12px; align-items: center; padding: 0; font-size: 1rem; color: inherit; }
   .buy input { width: 24px; min-height: 24px; margin: 10px 0 10px 12px; accent-color: var(--accent); }
+  .found .buy input { margin-left: 0; }
   .buy input:checked + span { color: var(--muted); text-decoration: line-through; }
   #shop-form { margin: 0 0 8px; }
   #shop li { padding: 0; }
@@ -207,9 +208,9 @@ async function wantAgain(name, type) {
     : db.collection('shopping').add({ name, type, got: false })));
 }
 
-// Whatever comes into the house no longer needs buying.
+// Whatever comes into the house no longer needs buying. Parmesan doesn't settle a wish for cheese, though.
 async function bought(name) {
-  for (const s of shopping.filter(s => matches(name, s.name))) await write(s.name, () => db.doc(`shopping/${s.id}`).delete());
+  for (const s of shopping.filter(s => matches(name, s.name, {}))) await write(s.name, () => db.doc(`shopping/${s.id}`).delete());
 }
 
 // Replaces a list's rows without dropping keyboard users back to the top of the page.
@@ -333,11 +334,14 @@ $('add').onsubmit = async event => {
   item.name = item.name.trim();
   if (!item.name) return;
   item.estimated = !!item.expires && item.expires === suggested;
-  const before = suggested, typed = JSON.stringify([...new FormData(form)]);
+  const before = suggested, typed = Object.fromEntries(new FormData(form));
   $('add-button').disabled = true;
-  // The form is cleared only once the item is saved, and only if nothing new was typed meanwhile.
+  // The form is cleared only once the item is saved. What was typed for the next item meanwhile stays.
   if (await write(item.name, () => db.collection('items').add(item))) {
-    if (JSON.stringify([...new FormData(form)]) === typed) form.reset();
+    const newer = [...form.elements].filter(e => e.name && e.value !== typed[e.name] && e.value !== suggested).map(e => [e, e.value]);
+    form.reset();
+    for (const [field, value] of newer) field.value = value;
+    $('item-name').onchange();
     await bought(item.name);
     await learn(item, before);
   }
@@ -408,10 +412,15 @@ const draft = () => db.doc('drafts/receipt');
 let draftWrites = 0, unsaved = false, unreadLines = 0;
 let stored = { items: [] }; // the draft as the store last reported it
 let confirmed = new Set(); // ids the store has confirmed holding
+const shown = new Set(); // ids of every row this page has had on screen
 const readFound = () => [...$('found').children].map(li => li.read());
 const asText = list => JSON.stringify(list.map(i => [i.id, i.name, i.type, i.qty, i.expires]));
 
 async function keepDraft() {
+  // Rows scanned on another device that never got on screen here must not be saved away.
+  const unseen = stored.items.filter(i => !shown.has(i.id));
+  if (unseen.length) unreadLines = Math.max(unreadLines, stored.unread ?? 0);
+  $('found').append(...unseen.map(foundRow));
   showReview();
   draftWrites++;
   const list = readFound();
@@ -453,6 +462,7 @@ function applyDraft() {
 }
 
 function foundRow(item) {
+  shown.add(item.id);
   const fields = {
     name: el('input', { value: item.name, required: true, pattern: '.*\\S.*', maxLength: 80, ariaLabel: 'Item name' }),
     type: el('select', { ariaLabel: `Type of ${item.name}` }, new Option('Food', 'food'), new Option('Supply', 'supply')),
@@ -464,18 +474,27 @@ function foundRow(item) {
     li.remove();
     keepDraft();
   } });
+  let guess = item.estimated ? item.expires : ''; // the date that counts as an estimate, not as read from the package
+  const cold = el('input', { type: 'checkbox', checked: !!item.frozen, ariaLabel: `${item.name} is in the freezer`, onchange() {
+    guess = fields.expires.value = cold.checked ? freeze({ name: fields.name.value }, today()).expires : li.suggested;
+  } });
+  const freezer = el('label', { className: 'buy' }, cold, 'In the freezer');
+  // Only for meat, fish and leftovers: scanned a day late, they would look past their date though frozen in time.
+  const offerFreezer = () => { freezer.hidden = !cold.checked && !shelf(fields.name.value)?.risky; };
+  offerFreezer();
   const have = items.find(i => matches(i.name, item.name) && matches(item.name, i.name));
   const li = el('li', {
     className: 'found',
     suggested: item.suggested ?? item.expires,
-    onchange: keepDraft,
+    onchange() { offerFreezer(); keepDraft(); },
     read: () => ({
       id: item.id,
       ...Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value.trim()])),
-      estimated: !!item.estimated && fields.expires.value === item.expires,
+      estimated: !!guess && fields.expires.value === guess,
+      ...(cold.checked && { frozen: true }),
       suggested: li.suggested, // the date Claude gave, so a correction is recognised even after a reload
     }),
-  }, fields.name, skip, fields.type, fields.qty, fields.expires,
+  }, fields.name, skip, fields.type, fields.qty, fields.expires, freezer,
   have ? el('p', { className: 'hint', textContent: `Already in your list: ${have.name}, ${label(have, today())}.` }) : '');
   return li;
 }

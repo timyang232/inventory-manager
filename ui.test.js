@@ -281,18 +281,18 @@ test.describe('page', { concurrency: 4 }, () => {
   });
 
   ui('buying something takes it off the shopping list, whichever way it was added',
-    { docs: { 'shopping/a': { name: 'cheese', type: 'food', got: false }, 'shopping/b': { name: 'butter', type: 'food', got: false }, 'shopping/c': { name: 'rice', type: 'food', got: false } },
-      reply: { items: [{ name: 'Cheddar cheese', days: 20 }, { name: 'Peanut butter', days: null }] } },
+    { docs: Object.fromEntries(['cheese', 'butter', 'rice', 'berries', 'eggs'].map(name => [`shopping/${name}`, { name, type: 'food', got: false }])),
+      reply: { items: [{ name: 'Cheese, sharp', days: 20 }, { name: 'Peanut butter', days: null }, { name: 'Strawberries', days: 2 }, { name: 'Eggs 12 count', days: 21 }] } },
     async p => {
       p.scan();
       await p.settle();
-      p.press('Add 2 items');
+      p.press('Add 4 items');
       await p.settle();
       p.fill(document.getElementById('item-name'), 'Brown rice');
       p.press('Add');
       await p.settle();
       return p.saved('shopping/').map(s => s.name);
-    }, r => assert.deepEqual(r, ['butter']));
+    }, r => assert.deepEqual(r, ['butter', 'berries']));
 
   ui('a missing ingredient goes on the shopping list from the recipe', { docs: { 'items/a': { name: 'Eggs', type: 'food', qty: '6', expires: '' }, 'items/b': { name: 'Spinach', type: 'food', qty: '1', expires: '' } } }, async p => {
     p.press('Put cheese on shopping list');
@@ -451,6 +451,70 @@ test.describe('page', { concurrency: 4 }, () => {
     await p.settle();
     return [name.value, p.names('food')];
   }, r => assert.deepEqual(r, ['Bread', ['Milk']]));
+
+  ui('the next item never gets the date of the last one', {}, async p => {
+    const name = document.getElementById('item-name'), expires = document.getElementById('item-expires');
+    p.fill(name, 'Milk');
+    p.fill(expires, p.day(26));
+    p.press('Add');
+    p.fill(name, 'Chicken breast');
+    await p.settle();
+    const shown = [name.value, expires.value];
+    p.press('Add');
+    await p.settle();
+    return { shown, saved: p.saved(), tomorrow: p.day(1), milk: p.day(26) };
+  }, r => {
+    assert.deepEqual(r.shown, ['Chicken breast', r.tomorrow]);
+    assert.deepEqual(r.saved.map(i => [i.name, i.expires, i.estimated]), [['Milk', r.milk, false], ['Chicken breast', r.tomorrow, true]]);
+  });
+
+  ui('a receipt scanned on the phone survives adding another one on the computer', { docs: scanned }, async p => {
+    p.press('Add 2 items');
+    window.fake.store.set('drafts/receipt', { unread: 1, items: [...window.fake.store.get('drafts/receipt').items, { id: 'p1', name: 'Pears', type: 'food', qty: '1', expires: '' }] });
+    window.fake.notify();
+    await p.settle();
+    return { saved: p.saved().map(i => i.name), draft: p.saved('drafts/')[0]?.items.map(i => i.name), found: p.found(), note: p.text('review-note') };
+  }, r => {
+    assert.deepEqual([r.saved, r.draft, r.found], [['Milk', 'Bread'], ['Pears'], ['Pears']]);
+    assert.match(r.note, /1 line couldn't be read/);
+  });
+
+  ui('a receipt scanned on the phone survives an edit on the computer', { docs: scanned }, async p => {
+    const bread = p.all('#found input[aria-label="Item name"]')[1];
+    bread.focus();
+    window.fake.store.set('drafts/receipt', { unread: 0, items: [...window.fake.store.get('drafts/receipt').items, { id: 'p1', name: 'Pears', type: 'food', qty: '1', expires: '' }] });
+    window.fake.notify();
+    await p.settle();
+    p.fill(bread, 'Rye bread');
+    await p.settle();
+    const kept = p.saved('drafts/')[0].items.map(i => i.name);
+    p.press('Skip Pears');
+    await p.settle();
+    return { kept, after: p.saved('drafts/')[0].items.map(i => i.name) };
+  }, r => assert.deepEqual(r, { kept: ['Milk', 'Rye bread', 'Pears'], after: ['Milk', 'Rye bread'] }));
+
+  ui('meat that went straight to the freezer can be added as frozen', { reply: { items: [{ name: 'Chicken thighs', days: 1 }, { name: 'Bread', days: 4 }] } }, async p => {
+    p.scan();
+    await p.settle();
+    const boxes = p.all('#found input[type=checkbox]'), dates = () => p.all('#found input[type=date]')[0].value;
+    const seen = [dates()];
+    boxes[0].click();
+    seen.push(dates());
+    boxes[0].click();
+    seen.push(dates());
+    boxes[0].click();
+    await p.settle();
+    const kept = p.saved('drafts/')[0].items.map(i => !!i.frozen);
+    p.press('Add 2 items');
+    await p.settle();
+    return { boxes: boxes.length, seen, want: [p.day(1), p.day(270), p.day(1)], kept, saved: p.saved(), learned: p.saved('drafts/').length };
+  }, r => {
+    assert.equal(r.boxes, 1); // bread can wait for "Froze it" in the list
+    assert.deepEqual(r.seen, r.want);
+    assert.deepEqual(r.kept, [true, false]);
+    assert.deepEqual(r.saved.map(i => [i.name, i.frozen, i.estimated, i.expires === r.want[1]]), [['Chicken thighs', true, true, true], ['Bread', undefined, true, false]]);
+    assert.equal(r.learned, 0);
+  });
 
   ui('the keyboard stays where it was when the lists are redrawn', { docs: { ...kitchen, 'shopping/s': { name: 'Tea', type: 'food', got: false } } }, async p => {
     const at = () => document.activeElement.ariaLabel || document.activeElement.id;

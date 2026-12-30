@@ -45,7 +45,7 @@ const words = text =>
 // "Peanut butter" is no butter and "Ice cream" no cream, unless that is what was asked for.
 const NOT_THE_SAME = words('peanut almond cashew oat soy coconut ice chocolate powdered evaporated condensed');
 // Words after a food's name that don't change what it is ("Chicken breast", "Milk 1 gallon").
-const FORMS = new Set(words('breast thigh wing drumstick leg tender fillet filet portion patty cube piece chop loin tenderloin roast rib boneless skinless lean whole half gallon quart pint dozen large medium small family value organic fresh sliced slice shredded block stick loaf bag pack floret crown stalk bunch clove head roma cherry pound lb oz'));
+const FORMS = new Set(words('breast thigh wing drumstick leg tender fillet filet portion patty cube piece chop loin tenderloin roast rib boneless skinless lean whole half gallon quart pint dozen large medium small family value organic fresh sliced slice shredded block stick loaf bag pack floret crown stalk bunch clove head roma cherry pound lb oz count ct'));
 const PRESERVED = words('frozen canned dried smoked');
 const KIND = {
   spaghetti: 'pasta', penne: 'pasta', macaroni: 'pasta', fusilli: 'pasta', linguine: 'pasta', rigatoni: 'pasta',
@@ -53,13 +53,14 @@ const KIND = {
   strawberry: 'berry', blueberry: 'berry', raspberry: 'berry', blackberry: 'berry',
 };
 
-// Whether an item is the wanted food. What it is comes last, so "Chicken broth" is no chicken.
-function matches(itemName, need) {
+// Whether an item is the wanted food. What it is comes last, so "Chicken broth" is no chicken,
+// or before a comma ("Cheese, sharp"). `kinds` lets a recipe that wants cheese take cheddar.
+function matches(itemName, need, kinds = KIND) {
   const have = words(itemName), want = words(need);
   const core = list => list.findLast(w => !FORMS.has(w) && !PRESERVED.includes(w)) ?? list.at(-1);
-  const both = w => [w, KIND[w]];
+  const both = w => [w, kinds[w]];
   return want.length > 0 && have.length > 0 && want.every(w => have.flatMap(both).includes(w))
-    && both(core(have)).includes(core(want)) && !NOT_THE_SAME.some(w => have.includes(w) && !want.includes(w));
+    && both(core(words(itemName.split(',')[0]))).includes(core(want)) && !NOT_THE_SAME.some(w => have.includes(w) && !want.includes(w));
 }
 
 // Used only when something bought without a receipt moves from the shopping list to the inventory.
@@ -90,15 +91,18 @@ const SHELF = [
 // Words that change what a food is, so the table doesn't apply ("Peanut butter", "Canned salmon").
 const OTHER_FOOD = new Set([...NOT_THE_SAME, ...PRESERVED, ...words('black instant vegan')]);
 
+const MEAT = new Set(words('chicken turkey duck beef veal steak brisket pork ham bacon sausage salami pepperoni prosciutto lamb meat meatball mince fish salmon tuna cod tilapia trout shrimp prawn crab lobster scallop clam mussel sushi'));
+const COOKED = words('leftover cooked rotisserie');
+
 // The food must be named last ("Blueberry muffins" are not blueberries). No answer beats a wrong one.
 function shelf(name) {
   const w = words(name);
-  if (w.includes('leftover') || w.includes('cooked')) return SHELF.find(s => s.name[0] === 'leftover');
+  if (COOKED.some(x => w.includes(x))) return SHELF.find(s => s.name[0] === 'leftover');
   if (w.some(x => OTHER_FOOD.has(x))) return undefined;
   const ends = () => SHELF.find(s => s.name.every((x, i) => x === w[w.length - s.name.length + i]));
   let found = ends();
   while (!found && FORMS.has(w.at(-1))) { w.pop(); found = ends(); }
-  return found;
+  return found && !found.risky && w.some(x => MEAT.has(x)) ? undefined : found; // "Chicken and potatoes" don't keep like potatoes
 }
 
 // `learned` maps a food to the days its owner's own corrections gave it, and wins over the table.
@@ -108,10 +112,11 @@ const estimate = (name, today, learned = {}) => {
   return days ? addDays(today, days) : '';
 };
 
-// What a corrected date teaches. Risky food always keeps its cautious time, and a slip of the year teaches nothing.
-function lesson({ name, type, expires }, suggested, today) {
+// What a corrected date teaches. Only food known to be harmless can teach anything: a longer time for
+// "Ham" or an unknown dish could make someone ill. A slip of the year teaches nothing either.
+function lesson({ name, type, expires, frozen }, suggested, today) {
   const days = daysLeft({ expires }, today);
-  if (type !== 'food' || !learnKey(name) || !expires || expires === suggested || shelf(name)?.risky || days < 1 || days > 730) return undefined;
+  if (type !== 'food' || frozen || !expires || expires === suggested || shelf(name)?.risky !== false || days < 1 || days > 730) return undefined;
   return { [learnKey(name)]: days };
 }
 
@@ -125,7 +130,8 @@ const thaw = (item, today) => ({ frozen: false, estimated: true, expires: estima
 
 function hint(item, today) {
   if (item.type !== 'food' || daysLeft(item, today) >= 0) return '';
-  if (item.frozen || words(item.name).includes('frozen')) return 'Food kept frozen stays safe, but it may taste less fresh by now.';
+  const w = words(item.name);
+  if (item.frozen || (w.includes('frozen') && ![...COOKED, 'thawed', 'defrosted'].some(x => w.includes(x)))) return 'Food kept frozen stays safe, but it may taste less fresh by now.';
   if (!shelf(item.name)) return 'If it has meat, fish or cooked leftovers in it, throw it out. Otherwise look and smell before you decide.';
   if (!isRisky(item)) return 'Often still fine after its date. Look and smell before you throw it away.';
   return `Meat, fish and leftovers can make you ill without smelling bad, so don't taste it to check. Throw it out${
